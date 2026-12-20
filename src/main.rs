@@ -7,7 +7,7 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 
-use repo_rules::{Base, Rules, Scope};
+use repo_rules::{Base, Entry, Found, Rules, Scope, Tree};
 
 #[derive(Parser)]
 #[command(name = "repo-rules", version, about, after_help = "Exit codes: 0 clean, 1 a rule is broken, 2 can't check.")]
@@ -66,7 +66,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
     // A bad `--base` is an error even when no rule uses it.
     let sha = base_rev.as_deref().map(|rev| resolve(&cli.root, rev)).transpose()?;
-    let paths = tracked(&cli.root, &rules.scope(&only)?)?;
+    let (paths, tree) = tracked(&cli.root, &rules.scope(&only)?)?;
     let mut read = BTreeMap::new();
     let mut at_base = BTreeMap::new();
     let mut read_at_base = |path: &str| {
@@ -80,11 +80,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let found = rules.check(
         &only,
         &paths,
+        &tree,
         &mut |path| {
             // Read each file once, however many rules look at it.
             if !read.contains_key(path) {
-                let bytes = std::fs::read(cli.root.join(path)).with_context(|| format!("read {path}"))?;
-                read.insert(path.to_owned(), String::from_utf8_lossy(&bytes).into_owned());
+                read.insert(path.to_owned(), read_real(&cli.root, path)?);
             }
             Ok(read[path].clone())
         },
@@ -153,22 +153,93 @@ fn show(root: &Path, sha: &str, path: &str) -> anyhow::Result<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&text).into_owned()))
 }
 
-/// The files in scope that git tracks, and new ones it doesn't ignore, so a rule also holds before `git add`.
-fn tracked(root: &Path, scope: &Scope) -> anyhow::Result<Vec<String>> {
-    if scope.under.is_empty() {
-        return Ok(Vec::new());
+/// The text of a file, which is no symlink and has none above it: the tree has followed those, and one it doesn't
+/// list is not followed here.
+fn read_real(root: &Path, path: &str) -> anyhow::Result<String> {
+    let mut at = root.to_path_buf();
+    for part in path.split('/') {
+        at.push(part);
+        let meta = at.symlink_metadata().with_context(|| format!("read {path}"))?;
+        ensure!(!meta.file_type().is_symlink(), "read {path}: {part} is a symlink that git doesn't list, so it is not followed");
     }
-    let mut args = vec!["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate", "--"];
+    let bytes = std::fs::read(at).with_context(|| format!("read {path}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// What git lists under the `pathspecs` (everywhere if none): tracked files and new ones it doesn't ignore. The disk
+/// says what each is. A tracked file that was deleted is gone, and so is a folder.
+fn listing(root: &Path, pathspecs: &[&str]) -> anyhow::Result<Vec<(String, Entry)>> {
+    let mut args = vec!["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--stage", "--"];
+    args.extend(pathspecs);
+    let out = git(root, &args)?;
+    let mut found = Vec::new();
+    for item in out.split(|&b| b == 0).filter(|item| !item.is_empty()) {
+        let item = std::str::from_utf8(item).context("a file name isn't UTF-8")?;
+        // A tracked file comes as `<mode> <object> <stage>\t<name>`, a new one as its name.
+        let staged = item.split_once('\t').and_then(|(meta, name)| {
+            let mut meta = meta.split(' ');
+            let (mode, oid) = (meta.next()?, meta.next()?);
+            (mode.len() == 6 && mode.bytes().all(|b| b.is_ascii_digit())).then_some((mode, oid, name))
+        });
+        let (mode, oid, name) = staged.map_or((None, None, item), |(mode, oid, name)| (Some(mode), Some(oid), name));
+        let Ok(meta) = root.join(name).symlink_metadata() else { continue };
+        let entry = if mode == Some("160000") {
+            Entry::Submodule
+        } else if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(root.join(name)).with_context(|| format!("read the symlink {name}"))?;
+            Entry::Symlink(target.into_os_string().into_string().map_err(|_| anyhow::anyhow!("the target of {name} isn't UTF-8"))?)
+        } else if meta.is_file() && mode == Some("120000") {
+            // Git has a symlink, and this checkout wrote it as a small file holding its target (`core.symlinks` is off).
+            let text = std::fs::read(root.join(name)).with_context(|| format!("read {name}"))?;
+            let blob = git(root, &["cat-file", "blob", oid.unwrap_or_default()])?;
+            ensure!(text == blob, "{name} is a symlink in git but a file with other text here: can't tell where it leads");
+            Entry::Symlink(String::from_utf8(text).with_context(|| format!("the target of {name} isn't UTF-8"))?)
+        } else if meta.is_file() {
+            Entry::File
+        } else {
+            continue;
+        };
+        found.push((name.to_owned(), entry));
+    }
+    Ok(found)
+}
+
+/// The files in scope that git tracks, and new ones it doesn't ignore, so a rule also holds before `git add`; and the
+/// tree of what git lists, to follow symlinks through. A symlink to a file is a file, and one to a folder is none.
+fn tracked(root: &Path, scope: &Scope) -> anyhow::Result<(Vec<String>, Tree<'static>)> {
+    // With no files in scope, a rule may still read one by name: the tree asks git about it.
+    let ask = |root: &Path| {
+        let root = root.to_path_buf();
+        move |path: &str| listing(&root, &[path])
+    };
+    if scope.under.is_empty() {
+        return Ok((Vec::new(), Tree::new([]).asking(ask(root))));
+    }
+    let mut pathspecs: Vec<&str> = Vec::new();
     // Looking for new files walks every folder git is asked about, so ask only about those the rules name.
-    if !scope.under.iter().any(String::is_empty) {
-        args.extend(scope.under.iter().map(String::as_str));
+    let everywhere = scope.under.iter().any(String::is_empty);
+    if !everywhere {
+        pathspecs.extend(scope.under.iter().map(String::as_str));
         // A name at the top makes git walk down from there and print each name as the disk has it. Asked about one
         // folder alone, it repeats what it was asked, and where case doesn't count `CI/x` passes for a new file.
-        args.push("repo-rules.toml");
+        pathspecs.push("repo-rules.toml");
     }
-    let out = git(root, &args)?;
-    let names = String::from_utf8(out).context("a file name isn't UTF-8")?;
-    // A deleted file stays listed until the deletion is staged; a symlink is checked at its target.
-    let is_file = |p: &&str| root.join(p).symlink_metadata().is_ok_and(|m| m.is_file());
-    Ok(names.split_terminator('\0').filter(|p| scope.has(p)).filter(is_file).map(str::to_owned).collect())
+    let mut listed = listing(root, &pathspecs)?;
+    listed.sort_by(|a, b| a.0.cmp(&b.0));
+    let tree = Tree::new(listed.clone());
+    // What the listing leaves out is asked for when a symlink leads there.
+    let tree = if everywhere { tree } else { tree.asking(ask(root)) };
+    let mut paths = Vec::new();
+    for (name, entry) in listed.iter().filter(|(name, _)| scope.has(name)) {
+        // A submodule is no file. A symlink to a folder is none either; one that leads nowhere is read as a file, to say so.
+        let file = match entry {
+            Entry::File => true,
+            Entry::Submodule => false,
+            Entry::Symlink(_) => !matches!(tree.resolve(name)?, Found::Dir(_)),
+        };
+        if file {
+            paths.push(name.clone());
+        }
+    }
+    Ok((paths, tree))
 }

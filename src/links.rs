@@ -7,8 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use regex::Regex;
+
+use crate::tree::{Found, Tree};
 
 /// One link that goes nowhere.
 #[derive(Debug, PartialEq, Eq)]
@@ -23,11 +25,12 @@ pub(crate) struct Broken {
 
 /// Every relative link in the Markdown file `md` (whose text is `text`) that doesn't resolve.
 ///
-/// `known` are the repository's files; `read` gives any file's text, for the headings of a linked Markdown file.
+/// `tree` is what the repository has, and where its symlinks lead; `read` gives any file's text, for the headings of a
+/// linked Markdown file. A link that can't be told (it leads out of the repository, or into a submodule) is an error.
 pub(crate) fn broken(
     md: &str,
     text: &str,
-    known: &BTreeSet<&str>,
+    tree: &Tree<'_>,
     read: &mut (dyn FnMut(&str) -> anyhow::Result<String> + '_),
 ) -> anyhow::Result<Vec<Broken>> {
     let mut found = Vec::new();
@@ -50,12 +53,20 @@ pub(crate) fn broken(
             let base = if is_fragment(md) { "" } else { parent(md) };
             if base.is_empty() { normalize(&target) } else { normalize(&format!("{base}/{target}")) }
         };
-        let file = known.contains(path.as_str());
-        let dir = path == "." || known.iter().any(|p| p.starts_with(&format!("{path}/")));
-        if !file && !dir {
-            found.push(Broken { line, link: link.clone(), reason: "no such file".to_owned() });
-            continue;
-        }
+        let file = match tree.target(&path)? {
+            Found::File(_) => true,
+            Found::Dir(_) => false,
+            Found::Missing(why) => {
+                let reason = why.map_or_else(|| "no such file".to_owned(), |why| format!("no such file: {why}"));
+                found.push(Broken { line, link: link.clone(), reason });
+                continue;
+            }
+            Found::Loop(via) => {
+                found.push(Broken { line, link: link.clone(), reason: format!("no such file: {via} is a loop of symlinks") });
+                continue;
+            }
+            Found::Cant(why) => bail!("{md}:{line}: {link}: can't tell where it leads: {why}"),
+        };
         let Some(anchor) = anchor else { continue };
         if !file || !Path::new(&path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
             continue;
@@ -275,12 +286,12 @@ mod tests {
 
     /// Every broken link in the Markdown files of a repository given in memory.
     fn broken_in(files: &[(&str, &str)]) -> Vec<String> {
-        let known: BTreeSet<&str> = files.iter().map(|(path, _)| *path).collect();
+        let tree = Tree::new(files.iter().map(|(path, _)| ((*path).to_owned(), crate::tree::Entry::File)));
         let mut read =
             |path: &str| files.iter().find(|(p, _)| *p == path).map(|(_, text)| (*text).to_owned()).with_context(|| format!("no {path}"));
         let mut found = Vec::new();
         for (path, text) in files.iter().filter(|(path, _)| Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"))) {
-            for b in broken(path, text, &known, &mut read).expect("checked") {
+            for b in broken(path, text, &tree, &mut read).expect("checked") {
                 found.push(format!("{path}:{}: {}: {}", b.line, b.link, b.reason));
             }
         }

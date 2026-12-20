@@ -144,6 +144,23 @@ a `#anchor` on a Markdown file is one of its headings (GitHub's slug, `-1` for a
 `<a id="...">`. Links to other sites aren't fetched, and neither fenced blocks nor inline code are read. A changelog
 fragment (`changelog.d/*.md`, but its `README.md`) is read from the root, where release folds it into `CHANGELOG.md`.
 
+A symlink to a file is read as that file, at its own path: a symlinked `x/s.md` is checked like a file with the target's text
+in `x/`, so a relative link in it resolves from `x/`, and the target is checked too, from its own folder. That is what
+GitHub shows for a README that is a symlink: the folder page renders it with links from the symlink's folder. Its page for
+the symlink itself shows only the target path (a "Symbolic link" notice), and a path through a symlinked folder is a
+404. So a link to a symlink resolves when what it leads to is a file or folder git lists or would add, and is a problem
+when not: nothing there (an ignored file is nothing), or a loop of symlinks. A link through a symlinked folder
+(`dl/x.txt` with `dl -> d`) is a problem too, because GitHub doesn't follow it. A symlink to a folder is not a file
+and no `files` pattern reads it. The same holds for every rule that reads files, `forbid`, `agree` and the documents of
+`mention` among them.
+
+What can't be followed is an error (exit 2) and is never read or judged: a symlink that leads outside the repository (a
+`..` past the top, or an absolute target), into a submodule, or nowhere or in a loop when a rule has to read it, a
+link to such a symlink, and a link into a submodule. A submodule itself is a good link. A checkout that writes symlinks
+as small files (Windows, `core.symlinks=false`) is read as the symlinks git has, if the file still has what git has;
+if not, it is an error. A `ratchet` file may not be a symlink. `require` and `mention` read no file and don't follow
+symlinks: a symlink to a file is a name, one to a folder is none, and neither is checked to lead anywhere.
+
 An `agree` compares every value its patterns find, so one pattern is enough when the values are in one file. Finding
 only one value is an error, but a pattern that stops matching some of them is not noticed.
 
@@ -210,7 +227,7 @@ values are gone is an error. If nothing matches the `pattern` of a rule with `un
 | --- | --- |
 | 0 | Every rule holds (a note on stderr says which rules had nothing to compare or excuse) |
 | 1 | A rule is broken, an exception is out of date, a value isn't among those it must be in, a number moved the wrong way, a folder lacks a required file, a document doesn't name a file or names one that is gone, or a boundary crate misses a lint |
-| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` without `--base`, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a file `tokens` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
+| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` without `--base`, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link that leads there, a file `tokens` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
 
 ## Limits
 

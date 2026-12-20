@@ -379,3 +379,184 @@ fn license_is_one_choice_everywhere() {
         assert!(!root.join(old).exists(), "{old} must not exist");
     }
 }
+
+// Symlinks. The rule: a symlink is read as the file it leads to, at its own path, and a link to one resolves when
+// that target is a file or folder git lists (or would add). What can't be followed is an error, never a pass.
+
+const LINKS: &str = "[[link]]\nid = 'links'\nwhy = 'x'\nfiles = ['**/*.md']\n";
+
+/// A repository with `repo-rules.toml` holding `rules`, the files, and then the symlinks `(path, target)`.
+#[cfg(unix)]
+fn linked(name: &str, rules: &str, files: &[(&str, &str)], links: &[(&str, &str)]) -> PathBuf {
+    let mut all = vec![("repo-rules.toml", rules)];
+    all.extend_from_slice(files);
+    let root = repo(name, &all);
+    for (path, target) in links {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+        std::os::unix::fs::symlink(target, path).expect("symlink");
+    }
+    root
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_markdown_file_is_checked_from_its_own_folder() {
+    // The issue's reproduction: `t.md` has a link that breaks from `x/`, and `x/s.md` leads to it.
+    let (bad, ok) = ("[bad](nope.md)\n", "[ok](../t.md)\n");
+    let root = linked("sym-issue", LINKS, &[("t.md", bad), ("other.md", "x\n")], &[("x/s.md", "../t.md")]);
+    let want = "t.md:1: [links] nope.md: no such file\nx/s.md:1: [links] nope.md: no such file\n";
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), want.into()));
+    // Only the symlink added: the file it leads to is new and not ignored, so it counts all the same.
+    commit(&root);
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), want.into()));
+    // Links are read from the symlink's folder, not the target's: this one is good only from `x/`.
+    std::fs::write(root.join("t.md"), ok).expect("write");
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), "t.md:1: [links] ../t.md: no such file\n".into()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rule_that_matches_only_symlinks_still_has_files() {
+    let root = linked("sym-only", LINKS, &[], &[("a.md", "real.md")]);
+    std::fs::write(root.join("real.md"), "[bad](nope.md)\n").expect("write");
+    std::fs::write(root.join(".gitignore"), "real.md\n").expect("write");
+    commit(&root);
+    // The target is ignored: git doesn't list it, so the symlink can't be read. That is an error, not "no file".
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("a.md") && err.contains("real.md"), "{err}");
+    std::fs::write(root.join(".gitignore"), "").expect("write");
+    assert_eq!(
+        repo_rules(&root, &["check"]),
+        (Some(1), "a.md:1: [links] nope.md: no such file\nreal.md:1: [links] nope.md: no such file\n".into())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_symlink_resolves_when_its_target_does() {
+    let md = "[l](link.txt) [f](dl) [c](chain1) [slash](dl/) [anchor](link.md#top)\n";
+    let files = [("b.md", md), ("real.txt", "x\n"), ("d2/x.txt", "x\n"), ("real.md", "# Top\n")];
+    let links = [("link.txt", "real.txt"), ("dl", "d2"), ("chain1", "chain2"), ("chain2", "real.txt"), ("link.md", "real.md")];
+    let root = linked("sym-good", LINKS, &files, &links);
+    assert_eq!(repo_rules(&root, &["check"]), (Some(0), String::new()));
+    // A new untracked target counts, like any new file.
+    commit(&root);
+    std::fs::write(root.join("new.txt"), "x\n").expect("write");
+    std::os::unix::fs::symlink("new.txt", root.join("n.txt")).expect("symlink");
+    std::fs::write(root.join("c.md"), "[n](n.txt) [h](link.md#nope)\n").expect("write");
+    let (code, out) = repo_rules(&root, &["check"]);
+    assert_eq!((code, out.as_str()), (Some(1), "c.md:1: [links] link.md#nope: no heading #nope in link.md\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_symlink_that_leads_nowhere_is_an_error() {
+    let md = "[a](broken) [b](chain1) [c](ign) [d](dl/x.txt) [e](loop1)\n";
+    let files = [("b.md", md), ("d2/x.txt", "x\n"), (".gitignore", "ignored.txt\n"), ("ignored.txt", "x\n")];
+    let links = [("broken", "gone.txt"), ("chain1", "chain2"), ("chain2", "gone.txt"), ("ign", "ignored.txt"), ("dl", "d2")];
+    let root = linked("sym-bad", LINKS, &files, &[&links[..], &[("loop1", "loop2"), ("loop2", "loop1")]].concat());
+    let (code, out) = repo_rules(&root, &["check"]);
+    let want = "b.md:1: [links] broken: no such file: broken -> gone.txt\n\
+        b.md:1: [links] chain1: no such file: chain2 -> gone.txt\n\
+        b.md:1: [links] ign: no such file: ign -> ignored.txt\n\
+        b.md:1: [links] dl/x.txt: no such file: dl is a symlink, which GitHub doesn't follow\n\
+        b.md:1: [links] loop1: no such file: loop1 -> loop2 is a loop of symlinks\n";
+    assert_eq!((code, out.as_str()), (Some(1), want));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_loop_that_must_be_read_is_an_error() {
+    let root = linked("sym-loop", LINKS, &[("ok.md", "x\n")], &[("a.md", "b.md"), ("b.md", "a.md")]);
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("loop"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_target_outside_the_repository_is_never_read() {
+    let name = "sym-outside";
+    let root = linked(name, LINKS, &[("ok.md", "[l](out)\n")], &[]);
+    let outside = root.parent().expect("a parent").join(format!("{name}-outside.md"));
+    std::fs::write(&outside, "[bad](nope.md)\n").expect("write");
+    for target in [format!("../{name}-outside.md"), outside.display().to_string()] {
+        std::os::unix::fs::symlink(&target, root.join("s.md")).expect("symlink");
+        let (code, out, err) = repo_rules_err(&root, &["check"]);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{target}: {err}");
+        assert!(err.contains("outside the repository"), "{err}");
+        // Only a link to it: not read, and not judged either.
+        std::fs::remove_file(root.join("s.md")).expect("rm");
+        std::os::unix::fs::symlink(&target, root.join("out")).expect("symlink");
+        let (code, out, err) = repo_rules_err(&root, &["check"]);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{target}: {err}");
+        assert!(err.contains("outside the repository"), "{err}");
+        std::fs::remove_file(root.join("out")).expect("rm");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_into_a_submodule_can_not_be_judged() {
+    let root = linked("sym-submodule", LINKS, &[("a.md", "[s](sub) [t](sub/x.md)\n")], &[]);
+    std::fs::create_dir_all(root.join("sub")).expect("mkdir");
+    let sha = "1234567890123456789012345678901234567890";
+    let cached = format!("160000,{sha},sub");
+    assert!(
+        Command::new("git").args(["update-index", "--add", "--cacheinfo", &cached]).current_dir(&root).status().expect("git").success()
+    );
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("submodule"), "{err}");
+    // The submodule itself is a good link; only what is inside it can't be told.
+    std::fs::write(root.join("a.md"), "[s](sub)\n").expect("write");
+    assert_eq!(repo_rules(&root, &["check"]), (Some(0), String::new()));
+    std::os::unix::fs::symlink("sub/x.md", root.join("s.md")).expect("symlink");
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("submodule"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_checkout_that_writes_symlinks_as_text_follows_them_too() {
+    // On Windows, `core.symlinks=false` makes git write a symlink as a small file holding its target.
+    let source = linked("sym-win-source", LINKS, &[("t.md", "[bad](nope.md)\n")], &[("x/s.md", "../t.md"), ("x/f", "../t.md")]);
+    std::fs::write(source.join("x/g.md"), "[f](f) [t](../t.md)\n").expect("write");
+    commit(&source);
+    let copy = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sym-win-copy");
+    let _ = std::fs::remove_dir_all(&copy);
+    let cloned = Command::new("git").args(["clone", "-q", "-c", "core.symlinks=false"]).arg(&source).arg(&copy).status().expect("git");
+    assert!(cloned.success());
+    assert!(std::fs::symlink_metadata(copy.join("x/s.md")).expect("stat").is_file(), "git wrote a plain file");
+    let want = "t.md:1: [links] nope.md: no such file\nx/s.md:1: [links] nope.md: no such file\n";
+    assert_eq!(repo_rules(&copy, &["check"]), (Some(1), want.into()));
+    // A plain file that has taken the place of a symlink with other text in it can't be told from an edit.
+    std::fs::write(copy.join("x/s.md"), "[edited](t.md)\n").expect("write");
+    let (code, out, err) = repo_rules_err(&copy, &["check"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("x/s.md"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn every_rule_that_reads_by_pattern_follows_a_symlink() {
+    let rules = "[[forbid]]\nid = 'todo'\nwhy = 'file an issue'\nfiles = ['src/**/*.rs']\npattern = 'TODO'\n";
+    let files = [("other/a.rs", "// TODO\n"), ("other/dir/b.rs", "x\n")];
+    let root = linked("sym-forbid", rules, &files, &[("src/a.rs", "../other/a.rs"), ("src/dir", "../other/dir")]);
+    // The target is outside the files the rule names, and is read all the same. A folder symlink is no file.
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), "src/a.rs:1: [todo] file an issue\n".into()));
+    std::os::unix::fs::symlink("../gone.rs", root.join("src/c.rs")).expect("symlink");
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("src/c.rs"), "{err}");
+    // An `agree` place that is a symlink out of the repository is not read.
+    let agree = "[[agree]]\nid = 'v'\nwhy = 'same'\nat = [{ file = 'a', pattern = '^v (.+)' }, { file = 'l', pattern = '^v (.+)' }]\n";
+    let root = linked("sym-agree", agree, &[("a", "v 1\n")], &[("l", "../sym-agree-outside")]);
+    std::fs::write(root.parent().expect("a parent").join("sym-agree-outside"), "v 1\n").expect("write");
+    let (code, _, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("outside the repository"), "{err}");
+}
