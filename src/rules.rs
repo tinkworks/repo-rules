@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 use crate::links;
 use crate::tokens::Tokens;
+use crate::tree::{Found, Tree};
 
 /// A parsed rules file.
 #[derive(Deserialize)]
@@ -263,6 +264,7 @@ impl fmt::Display for Problem {
 
 /// Reads a file by its path relative to the repository. Rules read through this, so a caller can serve files from anywhere.
 ///
+/// It reads a real file, never a symlink: [`Rules::check`] follows those itself, through the [`Tree`].
 /// A file that isn't there is an `Err`, never `Ok("")`. Some rules (`agree`) read files by name that are not in `paths`,
 /// so the reader must serve any path of the repository, not only the scoped ones.
 pub type Read<'a> = dyn FnMut(&str) -> anyhow::Result<String> + 'a;
@@ -412,17 +414,28 @@ impl Rules {
 
     /// Checks the rules named in `only` (all of them if empty) and returns what they found.
     ///
-    /// `paths` are the files in their [`scope`](Self::scope); `read` gives a file's text, from disk or anywhere else.
+    /// `paths` are the files in their [`scope`](Self::scope), a symlink to a file among them; `tree` is what git lists, to follow
+    /// symlinks and to resolve links. `read` gives a file's text, from disk or anywhere else.
     /// A rule about change (`ratchet`) needs `base`; without one it is an error. `read` must serve any repository path
     /// (see [`Read`]); a ratchet's file must also be in `paths`, which is the list of files git tracks for a command line caller.
-    pub fn check(&self, only: &[String], paths: &[String], read: &mut Read<'_>, mut base: Option<Base<'_>>) -> anyhow::Result<Checked> {
+    pub fn check(
+        &self,
+        only: &[String],
+        paths: &[String],
+        tree: &Tree<'_>,
+        read: &mut Read<'_>,
+        mut base: Option<Base<'_>>,
+    ) -> anyhow::Result<Checked> {
+        // The caller reads real files; a symlink is followed here, so that nothing outside the repository is read.
+        let mut through = |path: &str| -> anyhow::Result<String> { read(&tree.file(path)?) };
+        let read: &mut Read<'_> = &mut through;
         let on = |id: &String| only.is_empty() || only.contains(id);
         let mut out = Checked::default();
         for r in self.forbid.iter().filter(|r| on(&r.id)) {
             r.check(paths, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.link.iter().filter(|r| on(&r.id)) {
-            r.check(paths, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
+            r.check(paths, tree, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.agree.iter().filter(|r| on(&r.id)) {
             r.check(read, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
@@ -431,7 +444,7 @@ impl Rules {
             let base = need(&mut base).with_context(|| format!("rule `{}`", r.id))?;
             // The base is read from git, so the file must be one git lists: not ignored, not a symlink.
             ensure!(
-                paths.contains(&r.file),
+                paths.contains(&r.file) && !tree.is_symlink(&r.file)?,
                 "rule `{}`: {} is not a file git tracks or would add (symlinks and ignored files don't count)",
                 r.id,
                 r.file
@@ -439,13 +452,37 @@ impl Rules {
             r.check(read, base, &mut out).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.require.iter().filter(|r| on(&r.id)) {
-            r.check(paths, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
+            let files =
+                real_files(paths, tree, &r.id, |p| split(p).1 == r.file, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
+            r.check(&files, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.mention.iter().filter(|r| on(&r.id)) {
-            r.check(paths, read, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
+            let files = globs(&r.files).and_then(|g| real_files(paths, tree, &r.id, |p| g.is_match(p), &mut out.problems));
+            let files = files.with_context(|| format!("rule `{}`", r.id))?;
+            r.check(&files, tree, read, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
         }
         Ok(out)
     }
+}
+
+/// The files among `paths` for a rule that reads none of them. Of those it `names`, a symlink counts only where it leads to
+/// a file, and one that doesn't is a problem of the rule, said once. One that can't be judged (it leaves the repository)
+/// is an error.
+fn real_files(
+    paths: &[String],
+    tree: &Tree<'_>,
+    id: &str,
+    names: impl Fn(&str) -> bool,
+    problems: &mut Vec<Problem>,
+) -> anyhow::Result<Vec<String>> {
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        match if names(path) && tree.is_symlink(path)? { tree.why_not_file(path)? } else { None } {
+            None => files.push(path.clone()),
+            Some(why) => problems.push(Problem { at: path.clone(), id: id.to_owned(), message: why }),
+        }
+    }
+    Ok(files)
 }
 
 impl Forbid {
@@ -598,13 +635,12 @@ fn sets(doc: &toml::Value, tool: &str, name: &str) -> bool {
 }
 
 impl Link {
-    fn check(&self, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
+    fn check(&self, paths: &[String], tree: &Tree<'_>, read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
         let files = globs(&self.files)?;
-        let known: std::collections::BTreeSet<&str> = paths.iter().map(String::as_str).collect();
         let mut looked = false;
         for path in paths.iter().filter(|p| files.is_match(p)) {
             looked = true;
-            for broken in links::broken(path, &read(path)?, &known, read)? {
+            for broken in links::broken(path, &read(path)?, tree, read)? {
                 out.problems.push(Problem {
                     at: format!("{path}:{}", broken.line),
                     id: self.id.clone(),
@@ -804,6 +840,26 @@ struct Named {
     line: usize,
 }
 
+/// Why a name that must be a file or a folder isn't one, or none if it is. The file system finds it, so a symlink counts where
+/// it leads to something git lists or would add. What can't be told (it leaves the repository) is an error.
+fn missing(n: &Named, tree: &Tree<'_>) -> anyhow::Result<Option<String>> {
+    let mut via = None;
+    for p in &n.paths {
+        match tree.resolve(p)? {
+            Found::File(_) | Found::Dir(_) => return Ok(None),
+            Found::Missing(at) => via = via.or(at),
+            Found::Loop(at) => via = via.or(Some(format!("{at} is a loop of symlinks"))),
+            Found::Cant(why) => bail!("can't tell if it exists: {why}"),
+        }
+    }
+    let what = match n.paths.as_slice() {
+        [] => "leads out of the repository".to_owned(),
+        [one] => format!("{one} does not exist"),
+        many => format!("none of {} exists", many.join(", ")),
+    };
+    Ok(Some(via.map_or(what.clone(), |via| format!("{what} ({via} leads nowhere)"))))
+}
+
 impl Mention {
     /// Every folder the rule reads a name relative to, as written.
     fn from(&self) -> impl Iterator<Item = &String> {
@@ -872,7 +928,7 @@ impl Mention {
         Ok((wanted, docs))
     }
 
-    fn check(&self, paths: &[String], read: &mut Read<'_>, problems: &mut Vec<Problem>) -> anyhow::Result<()> {
+    fn check(&self, paths: &[String], tree: &Tree<'_>, read: &mut Read<'_>, problems: &mut Vec<Problem>) -> anyhow::Result<()> {
         use std::collections::BTreeSet;
         let name = one_group(&self.name)?;
         let exist = self.exist.as_ref().map(|e| one_group(&e.name)).transpose()?;
@@ -940,17 +996,14 @@ impl Mention {
                     });
                 }
             }
-            for n in must.iter().filter(|n| !n.paths.iter().any(|p| known.contains(p.as_str()) || is_folder(p))) {
-                let what = match n.paths.as_slice() {
-                    [] => "leads out of the repository".to_owned(),
-                    [one] => format!("{one} does not exist"),
-                    many => format!("none of {} exists", many.join(", ")),
-                };
-                problems.push(Problem {
-                    at: format!("{doc}:{}", n.line),
-                    id: self.id.clone(),
-                    message: format!("`{}`: {what}: {}", n.name, self.why),
-                });
+            for n in &must {
+                if let Some(what) = missing(n, tree).with_context(|| format!("{doc}:{}: `{}`", n.line, n.name))? {
+                    problems.push(Problem {
+                        at: format!("{doc}:{}", n.line),
+                        id: self.id.clone(),
+                        message: format!("`{}`: {what}: {}", n.name, self.why),
+                    });
+                }
             }
         }
         // A pattern that finds nothing would report every file, so it is wrong, not the documents.
@@ -1061,6 +1114,7 @@ fn globs<S: AsRef<str>>(patterns: impl IntoIterator<Item = S>) -> anyhow::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree::Entry;
 
     fn run(rules: &str, files: &[(&str, &str)], base: Option<&[(&str, &str)]>) -> anyhow::Result<Checked> {
         let paths: Vec<String> = files.iter().map(|(p, _)| (*p).to_owned()).collect();
@@ -1070,7 +1124,8 @@ mod tests {
         };
         let mut at_base = |path: &str| Ok(base.and_then(|b| b.iter().find(|(p, _)| *p == path)).map(|f| f.1.to_owned()));
         let base = base.map(|_| Base { rev: "abc123", read: &mut at_base });
-        Rules::parse(rules)?.check(&[], &paths, &mut read, base)
+        let tree = Tree::new(paths.iter().map(|p| (p.clone(), Entry::File)));
+        Rules::parse(rules)?.check(&[], &paths, &tree, &mut read, base)
     }
 
     fn check(rules: &str, files: &[(&str, &str)]) -> anyhow::Result<Vec<String>> {
@@ -1274,7 +1329,7 @@ mod tests {
         let mut read = |_: &str| Ok("80%".to_owned());
         let mut at_base = |_: &str| Ok(None);
         let base = Some(Base { rev: "abc123", read: &mut at_base });
-        let err = rules.check(&[], &[], &mut read, base).err().expect("an error");
+        let err = rules.check(&[], &[], &Tree::new([]), &mut read, base).err().expect("an error");
         assert!(format!("{err:#}").contains("symlinks"), "{err:#}");
     }
 

@@ -6,6 +6,7 @@ Checks a repository's written rules without compiling anything.
 
 - `src/rules.rs`: the rules file and checking it. Files come in through a closure, so tests need no disk.
 - `src/links.rs`: the relative links in Markdown: their targets, and the headings a `#anchor` may name.
+- `src/tree.rs`: what git lists at each path and where symlinks lead; nothing outside the repository is read.
 - `src/main.rs`: commands; lists files with `git ls-files` and reads each at most once.
 - `repo-rules.toml`: this repository's own rules, checked by `tests/cli.rs`.
 - `.github/workflows/release.yml`: releases main's newest green commit when dispatched.
