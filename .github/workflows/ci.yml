@@ -81,11 +81,11 @@ jobs:
     steps:
       # The code, the toolchain and the dependencies, at the same time. If only a cache fails, it warns and
       # cargo gets what is missing. Dependabot can't update it: ci-setup's README says which commit to pin.
-      - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
+      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
         id: setup
         with:
           sha: ${{ inputs.ref }}
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest@0.9.152
       - if: ${{ !inputs.test }}
@@ -130,7 +130,7 @@ jobs:
       RUSTUP_TOOLCHAIN: stable # the runner's own: nothing compiles, so don't download the pinned one
     steps:
       # The code, and our own tools on PATH, each checked against the SHA-256 this release pins. No Rust here.
-      - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
+      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
         with:
           sha: ${{ inputs.ref }}
           fetch-depth: 0 # release-plan needs every tag when the version changed
@@ -138,7 +138,7 @@ jobs:
           tools: |
             lock-rules
             release-plan
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
       - run: pip install --user --no-deps actionlint-py==1.7.12.25
@@ -187,4 +187,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       # Adds the commands that find the merge to blame. ci-verdict is only downloaded then.
       - if: failure() && github.event_name == 'push'
-        uses: tinkworks/ci-verdict/red-main@5e673bc63e8ee64567767a04a7ab526a4526e86b # main after 0.3.0: that release has no action
+        uses: tinkworks/ci-verdict/red-main@4bb40437b427968cd2a293a695e306f2c0616395 # main after 0.3.0: that release has no action
