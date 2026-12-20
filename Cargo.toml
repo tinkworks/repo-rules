@@ -1,7 +1,7 @@
 [package]
 name = "repo-rules"
 description = "Checks a repository's written rules without compiling anything."
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.99"
 license = "FSL-1.1-ALv2"
