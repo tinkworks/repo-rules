@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::links;
 use crate::tokens::Tokens;
-use crate::tree::Tree;
+use crate::tree::{Found, Tree};
 
 /// A parsed rules file.
 #[derive(Deserialize)]
@@ -452,13 +452,37 @@ impl Rules {
             r.check(read, base, &mut out).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.require.iter().filter(|r| on(&r.id)) {
-            r.check(paths, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
+            let files =
+                real_files(paths, tree, &r.id, |p| split(p).1 == r.file, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
+            r.check(&files, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.mention.iter().filter(|r| on(&r.id)) {
-            r.check(paths, read, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
+            let files = globs(&r.files).and_then(|g| real_files(paths, tree, &r.id, |p| g.is_match(p), &mut out.problems));
+            let files = files.with_context(|| format!("rule `{}`", r.id))?;
+            r.check(&files, tree, read, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
         }
         Ok(out)
     }
+}
+
+/// The files among `paths` for a rule that reads none of them. Of those it `names`, a symlink counts only where it leads to
+/// a file, and one that doesn't is a problem of the rule, said once. One that can't be judged (it leaves the repository)
+/// is an error.
+fn real_files(
+    paths: &[String],
+    tree: &Tree<'_>,
+    id: &str,
+    names: impl Fn(&str) -> bool,
+    problems: &mut Vec<Problem>,
+) -> anyhow::Result<Vec<String>> {
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        match if names(path) && tree.is_symlink(path)? { tree.why_not_file(path)? } else { None } {
+            None => files.push(path.clone()),
+            Some(why) => problems.push(Problem { at: path.clone(), id: id.to_owned(), message: why }),
+        }
+    }
+    Ok(files)
 }
 
 impl Forbid {
@@ -816,6 +840,26 @@ struct Named {
     line: usize,
 }
 
+/// Why a name that must be a file or a folder isn't one, or none if it is. The file system finds it, so a symlink counts where
+/// it leads to something git lists or would add. What can't be told (it leaves the repository) is an error.
+fn missing(n: &Named, tree: &Tree<'_>) -> anyhow::Result<Option<String>> {
+    let mut via = None;
+    for p in &n.paths {
+        match tree.resolve(p)? {
+            Found::File(_) | Found::Dir(_) => return Ok(None),
+            Found::Missing(at) => via = via.or(at),
+            Found::Loop(at) => via = via.or(Some(format!("{at} is a loop of symlinks"))),
+            Found::Cant(why) => bail!("can't tell if it exists: {why}"),
+        }
+    }
+    let what = match n.paths.as_slice() {
+        [] => "leads out of the repository".to_owned(),
+        [one] => format!("{one} does not exist"),
+        many => format!("none of {} exists", many.join(", ")),
+    };
+    Ok(Some(via.map_or(what.clone(), |via| format!("{what} ({via} leads nowhere)"))))
+}
+
 impl Mention {
     /// Every folder the rule reads a name relative to, as written.
     fn from(&self) -> impl Iterator<Item = &String> {
@@ -884,7 +928,7 @@ impl Mention {
         Ok((wanted, docs))
     }
 
-    fn check(&self, paths: &[String], read: &mut Read<'_>, problems: &mut Vec<Problem>) -> anyhow::Result<()> {
+    fn check(&self, paths: &[String], tree: &Tree<'_>, read: &mut Read<'_>, problems: &mut Vec<Problem>) -> anyhow::Result<()> {
         use std::collections::BTreeSet;
         let name = one_group(&self.name)?;
         let exist = self.exist.as_ref().map(|e| one_group(&e.name)).transpose()?;
@@ -952,17 +996,14 @@ impl Mention {
                     });
                 }
             }
-            for n in must.iter().filter(|n| !n.paths.iter().any(|p| known.contains(p.as_str()) || is_folder(p))) {
-                let what = match n.paths.as_slice() {
-                    [] => "leads out of the repository".to_owned(),
-                    [one] => format!("{one} does not exist"),
-                    many => format!("none of {} exists", many.join(", ")),
-                };
-                problems.push(Problem {
-                    at: format!("{doc}:{}", n.line),
-                    id: self.id.clone(),
-                    message: format!("`{}`: {what}: {}", n.name, self.why),
-                });
+            for n in &must {
+                if let Some(what) = missing(n, tree).with_context(|| format!("{doc}:{}: `{}`", n.line, n.name))? {
+                    problems.push(Problem {
+                        at: format!("{doc}:{}", n.line),
+                        id: self.id.clone(),
+                        message: format!("`{}`: {what}: {}", n.name, self.why),
+                    });
+                }
             }
         }
         // A pattern that finds nothing would report every file, so it is wrong, not the documents.

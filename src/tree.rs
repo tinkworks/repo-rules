@@ -57,12 +57,15 @@ struct Inner<'a> {
     entries: BTreeMap<String, Entry>,
     asked: BTreeSet<String>,
     more: Option<Box<More<'a>>>,
+    /// The folders from the top of the repository down to the root the paths are relative to: they start with `..` when a
+    /// symlink leads above that root and stays in the repository.
+    prefix: Vec<String>,
 }
 
 impl<'a> Tree<'a> {
     /// A tree of exactly these entries.
     pub fn new(entries: impl IntoIterator<Item = (String, Entry)>) -> Self {
-        Tree(RefCell::new(Inner { entries: entries.into_iter().collect(), asked: BTreeSet::new(), more: None }))
+        Tree(RefCell::new(Inner { entries: entries.into_iter().collect(), asked: BTreeSet::new(), more: None, prefix: Vec::new() }))
     }
 
     /// Asks `more` about a path the entries don't have, for a caller that listed only part of the repository.
@@ -72,9 +75,33 @@ impl<'a> Tree<'a> {
         self
     }
 
+    /// Says that the paths are relative to a folder below the top of the repository, `prefix` being its path from the top as
+    /// `git rev-parse --show-prefix` prints it (`a/b/`, or nothing).
+    #[must_use]
+    pub fn within(self, prefix: &str) -> Self {
+        self.0.borrow_mut().prefix = prefix.split('/').filter(|p| !p.is_empty()).map(str::to_owned).collect();
+        self
+    }
+
+    /// `full`, a path from the top of the repository, as the paths here are written: from the root.
+    fn written(&self, full: &[String]) -> String {
+        let me = self.0.borrow();
+        let common = me.prefix.iter().zip(full).take_while(|(a, b)| a == b).count();
+        let ups = std::iter::repeat_n("..", me.prefix.len() - common);
+        ups.chain(full[common..].iter().map(String::as_str)).collect::<Vec<_>>().join("/")
+    }
+
     fn at(&self, path: &str) -> anyhow::Result<At> {
         let mut me = self.0.borrow_mut();
         if path.is_empty() {
+            return Ok(At::Dir);
+        }
+        // Above the root: the folders on the way down to it are there; nothing is above the top.
+        let ups = path.split('/').take_while(|p| *p == "..").count();
+        if ups > me.prefix.len() {
+            return Ok(At::Nothing);
+        }
+        if ups > 0 && path.split('/').all(|p| p == "..") {
             return Ok(At::Dir);
         }
         let dir = format!("{path}/");
@@ -102,7 +129,8 @@ impl<'a> Tree<'a> {
     /// Where `path` leads, following every symlink on the way as the file system does.
     pub fn resolve(&self, path: &str) -> anyhow::Result<Found> {
         let mut todo: VecDeque<String> = path.split('/').map(str::to_owned).collect();
-        let mut done: Vec<String> = Vec::new();
+        // From the top of the repository, so that `..` can leave the root and stay inside.
+        let mut done: Vec<String> = self.0.borrow().prefix.clone();
         let (mut hops, mut via) = (0, None);
         while let Some(part) = todo.pop_front() {
             match part.as_str() {
@@ -115,7 +143,7 @@ impl<'a> Tree<'a> {
                 }
                 _ => done.push(part),
             }
-            let here = done.join("/");
+            let here = self.written(&done);
             let last = todo.iter().all(|p| p.is_empty() || p == ".");
             match self.at(&here)? {
                 At::Nothing => return Ok(Found::Missing(via)),
@@ -144,7 +172,7 @@ impl<'a> Tree<'a> {
                 }
             }
         }
-        let here = done.join("/");
+        let here = self.written(&done);
         Ok(match self.at(&here)? {
             At::Entry(Entry::File) => Found::File(here),
             At::Dir | At::Entry(Entry::Submodule) => Found::Dir(here),
@@ -160,6 +188,10 @@ impl<'a> Tree<'a> {
         }
         match self.resolve(path)? {
             Found::File(real) => Ok(real),
+            // Below a folder git doesn't list, `..` can't be folded: it may lead anywhere.
+            Found::Missing(None) if path.split('/').any(|p| p == "..") => {
+                bail!("{path} can't be read: it goes up with `..` from a folder git doesn't list")
+            }
             Found::Missing(None) => Ok(path.to_owned()),
             Found::Dir(_) => bail!("{path} is a folder, not a file"),
             Found::Missing(Some(via)) => {
@@ -168,6 +200,18 @@ impl<'a> Tree<'a> {
             Found::Loop(via) => bail!("{path} is a loop of symlinks: {via}"),
             Found::Cant(why) => bail!("{path} can't be read: {why}"),
         }
+    }
+
+    /// Why a symlink in `path` is no file to read, or none if it leads to one. What can't be judged is an error.
+    pub(crate) fn why_not_file(&self, path: &str) -> anyhow::Result<Option<String>> {
+        Ok(match self.resolve(path)? {
+            Found::File(_) => None,
+            Found::Dir(_) => Some(format!("{path} is a symlink to a folder, not a file")),
+            Found::Missing(Some(via)) => Some(format!("{path} leads nowhere: {via} isn't a file git lists or would add")),
+            Found::Missing(None) => Some(format!("{path} is not a file git lists")),
+            Found::Loop(via) => Some(format!("{path} is a loop of symlinks: {via}")),
+            Found::Cant(why) => bail!("{path} can't be judged: {why}"),
+        })
     }
 
     /// Where a link to `path` in Markdown goes: `path` is the one the link names, with `.` and `..` folded out.
@@ -286,5 +330,24 @@ mod tests {
         assert_eq!(t.resolve("x/l").unwrap(), Found::File("other/a".into()));
         assert_eq!(t.resolve("x/l").unwrap(), Found::File("other/a".into()));
         assert_eq!(asked.borrow().len(), 1, "{:?}", asked.borrow());
+    }
+
+    #[test]
+    fn a_root_below_the_top_may_lead_up_and_stays_inside() {
+        let t = Tree::new([("l".to_owned(), Entry::Symlink("../o".to_owned())), ("up".to_owned(), Entry::Symlink("../../x".to_owned()))])
+            .within("sub/")
+            .asking(|path| Ok(if path == "../o" { vec![("../o".to_owned(), Entry::File)] } else { Vec::new() }));
+        assert_eq!(t.resolve("l").unwrap(), Found::File("../o".into()));
+        // Back down through the root's own name is the root.
+        assert_eq!(t.resolve("../sub/l").unwrap(), Found::File("../o".into()));
+        assert!(matches!(t.resolve("up").unwrap(), Found::Cant(_)));
+        assert_eq!(t.resolve("..").unwrap(), Found::Dir("..".into()));
+    }
+
+    #[test]
+    fn a_dotdot_below_a_path_git_does_not_list_is_not_read() {
+        let t = tree(&[("a/f", None)]);
+        assert_eq!(t.file("a/../a/f").unwrap(), "a/f");
+        assert!(t.file("ign/../../o").unwrap_err().to_string().contains(".."));
     }
 }

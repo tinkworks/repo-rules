@@ -560,3 +560,141 @@ fn every_rule_that_reads_by_pattern_follows_a_symlink() {
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("outside the repository"), "{err}");
 }
+
+// Review of the symlink change: what a symlink that leads nowhere must not pass for, and the paths that must not leave.
+
+#[cfg(unix)]
+#[test]
+fn require_is_not_met_by_a_symlink_that_leads_nowhere() {
+    let rules = "[[require]]\nid = 'req'\nwhy = 'say what it is'\ndirs = ['crates/*']\nfile = 'README.md'\n";
+    let files = [("real.md", "x\n"), ("crates/c/README.md", "x\n"), ("crates/d/x.txt", "x\n")];
+    let links = [("crates/a/README.md", "gone.md"), ("crates/b/README.md", "../../real.md"), ("crates/d/README.md", "../")];
+    let root = linked("sym-require", rules, &files, &links);
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(out.contains("crates/a/README.md: [req] crates/a/README.md leads nowhere"), "{out}");
+    // A symlink to a folder is no file either; one to a file, and a real file, are.
+    assert!(out.contains("crates/d: [req] no README.md"), "{out}");
+    assert!(!out.contains("crates/b") && !out.contains("crates/c"), "{out}");
+    // One that leaves the repository can't be judged.
+    std::fs::create_dir_all(root.join("crates/e")).expect("mkdir");
+    std::os::unix::fs::symlink("../../../outside.md", root.join("crates/e/README.md")).expect("symlink");
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("outside the repository"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn mention_does_not_take_a_symlink_that_leads_nowhere_for_a_file() {
+    let rules = "[[mention]]\nid = 'map'\nwhy = 'name it'\nfiles = ['src/a.rs']\nin = 'MAP.md'\nas = '^- `([^`]+)`'\n";
+    let map = "- `src/a.rs`\n- `src/b`\n- `src/c`\n";
+    let root = linked("sym-mention", rules, &[("src/a.rs", "x\n"), ("MAP.md", map)], &[("src/b", "gone"), ("src/c", "a.rs")]);
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert_eq!(out, "MAP.md:2: [map] `src/b`: src/b does not exist (src/b -> gone leads nowhere): name it\n");
+    // A file that must be named and is a symlink to nothing is said once, by the rule.
+    let rules = "[[mention]]\nid = 'map'\nwhy = 'name it'\nfiles = ['src/*']\nin = 'MAP.md'\nas = '^- `([^`]+)`'\n";
+    std::fs::write(root.join("repo-rules.toml"), rules).expect("write");
+    std::fs::write(root.join("MAP.md"), "- `src/a.rs`\n- `src/c`\n").expect("write");
+    std::fs::remove_file(root.join("src/b")).expect("rm");
+    std::os::unix::fs::symlink("gone", root.join("src/b")).expect("symlink");
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(out.contains("src/b: [map] src/b leads nowhere"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dotdot_below_a_folder_git_does_not_list_never_leaves_the_repository() {
+    let agree = "[[agree]]\nid = 'v'\nwhy = 'same'\nat = [{ file = 'a', pattern = '^v (.+)' }, { file = 'ign/../../outdir/o.md', pattern = '^v (.+)' }]\n";
+    let root = repo("dotdot", &[("repo-rules.toml", agree), (".gitignore", "ign/\n"), ("a", "v 1\n"), ("ign/x", "x\n")]);
+    let outdir = root.parent().expect("a parent").join("outdir");
+    std::fs::create_dir_all(&outdir).expect("mkdir");
+    std::fs::write(outdir.join("o.md"), "v 2\n").expect("write");
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    // Read, it would be a disagreement (exit 1); it is not read.
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("..") && err.contains("o.md"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tracked_symlink_replaced_by_a_file_is_that_file() {
+    let rules = "[[forbid]]\nid = 'todo'\nwhy = 'file an issue'\nfiles = ['**/*.md']\npattern = 'TODO'\n";
+    let root = linked("sym-replaced", rules, &[("t.md", "ok\n")], &[("s.md", "t.md")]);
+    commit(&root);
+    std::fs::remove_file(root.join("s.md")).expect("rm");
+    std::fs::write(root.join("s.md"), "TODO\n").expect("write");
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), "s.md:1: [todo] file an issue\n".into()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_in_conflict_is_listed_once() {
+    let rules = "[[forbid]]\nid = 'todo'\nwhy = 'file an issue'\nfiles = ['**/*.rs']\npattern = 'TODO'\n";
+    let root = repo("conflict", &[("repo-rules.toml", rules), ("a.rs", "x\n")]);
+    commit(&root);
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .expect("git")
+    };
+    assert!(git(&["checkout", "-q", "-b", "other"]).status.success());
+    std::fs::write(root.join("a.rs"), "// TODO one\n").expect("write");
+    assert!(git(&["commit", "-qam", "o"]).status.success());
+    assert!(git(&["checkout", "-q", "-"]).status.success());
+    std::fs::write(root.join("a.rs"), "// TODO two\n").expect("write");
+    assert!(git(&["commit", "-qam", "m"]).status.success());
+    assert!(!git(&["merge", "other"]).status.success(), "a conflict");
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!(code, Some(1), "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "one for each side, not for each stage: {out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_root_below_the_top_follows_a_symlink_to_a_file_elsewhere_in_the_repository() {
+    let rules = "[[link]]\nid = 'links'\nwhy = 'x'\nfiles = ['**/*.md']\n";
+    let root = linked("sym-below", "", &[("sub/repo-rules.toml", rules), ("other.md", "[bad](nope.md)\n")], &[("sub/s.md", "../other.md")]);
+    let sub = root.join("sub");
+    let (code, out, err) = repo_rules_err(&sub, &["check"]);
+    assert_eq!((code, out.as_str()), (Some(1), "s.md:1: [links] nope.md: no such file\n"), "{err}");
+    // Above the top of the repository is still outside.
+    std::os::unix::fs::symlink("../../x.md", sub.join("up.md")).expect("symlink");
+    let (code, _, err) = repo_rules_err(&sub, &["check"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("outside the repository"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_anchor_in_a_link_to_a_symlinked_markdown_file_is_checked() {
+    let root = linked("sym-anchor", LINKS, &[("g.md", "# Real\n"), ("a.md", "[x](guide#nope) [y](guide#real)\n")], &[("guide", "g.md")]);
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), "a.md:1: [links] guide#nope: no heading #nope in guide\n".into()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_a_folder_is_left_out_with_a_note() {
+    let rules = "[[forbid]]\nid = 'todo'\nwhy = 'file an issue'\nfiles = ['**/*.rs']\npattern = 'TODO'\n";
+    let root = linked("sym-folder-note", rules, &[("d/a.rs", "ok\n"), ("src/b.rs", "ok\n")], &[("src/dl.rs", "../d")]);
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(err.contains("note: src/dl.rs is a symlink to a folder"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_file_named_like_a_line_of_gits_listing_is_new() {
+    let rules = "[[forbid]]\nid = 'todo'\nwhy = 'file an issue'\nfiles = ['**/*.rs']\npattern = 'TODO'\n";
+    let name = "100644 0000000000000000000000000000000000000000 0\tx.rs";
+    let root = repo("sym-listing", &[("repo-rules.toml", rules), (name, "// TODO\n")]);
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(out.starts_with(name), "{out}");
+}

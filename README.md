@@ -156,10 +156,21 @@ and no `files` pattern reads it. The same holds for every rule that reads files,
 
 What can't be followed is an error (exit 2) and is never read or judged: a symlink that leads outside the repository (a
 `..` past the top, or an absolute target), into a submodule, or nowhere or in a loop when a rule has to read it, a
-link to such a symlink, and a link into a submodule. A submodule itself is a good link. A checkout that writes symlinks
-as small files (Windows, `core.symlinks=false`) is read as the symlinks git has, if the file still has what git has;
-if not, it is an error. A `ratchet` file may not be a symlink. `require` and `mention` read no file and don't follow
-symlinks: a symlink to a file is a name, one to a folder is none, and neither is checked to lead anywhere.
+link to such a symlink, and a link into a submodule. A submodule itself is a good link. A path a rule reads is never
+folded through `..` below a folder git doesn't list: that is an error too, so nothing outside the repository is read.
+With `-C` below the top of the repository, a symlink may lead up to a file elsewhere in the same repository, but not
+above its top. A checkout that writes symlinks as small files (Windows, `core.symlinks=false`) is read as the symlinks
+git has, if the file still has what git has; if not, it is an error. With symlinks on (the default), a tracked symlink
+replaced by a regular file is that file, as `git add` will have it. A `ratchet` file may not be a symlink. A file in
+conflict is one file, however many stages git lists for it. A symlink to a folder that a `files` pattern matches is left
+out with a note on stderr.
+
+`require` and `mention` read no file, but they don't take a symlink for a file it doesn't lead to. A symlink counts as the
+file `require` asks for, or as a file a `mention` document must name, only where it leads to a file git lists or would
+add; one that leads nowhere, to a folder or in a loop is a problem of the rule, at the symlink, and one that leaves the
+repository is an error. A name a `mention` document gives (`as`, or `exist.as`) must exist as the file system finds it:
+`src/b` with `src/b -> gone` does not exist. A link `[x](guide#nope)` to a symlink `guide -> g.md` is checked against
+the headings of `g.md`.
 
 An `agree` compares every value its patterns find, so one pattern is enough when the values are in one file. Finding
 only one value is an error, but a pattern that stops matching some of them is not noticed.
@@ -227,7 +238,7 @@ values are gone is an error. If nothing matches the `pattern` of a rule with `un
 | --- | --- |
 | 0 | Every rule holds (a note on stderr says which rules had nothing to compare or excuse) |
 | 1 | A rule is broken, an exception is out of date, a value isn't among those it must be in, a number moved the wrong way, a folder lacks a required file, a document doesn't name a file or names one that is gone, or a boundary crate misses a lint |
-| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` without `--base`, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link that leads there, a file `tokens` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
+| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` without `--base`, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
 
 ## Limits
 

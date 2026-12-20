@@ -53,9 +53,9 @@ pub(crate) fn broken(
             let base = if is_fragment(md) { "" } else { parent(md) };
             if base.is_empty() { normalize(&target) } else { normalize(&format!("{base}/{target}")) }
         };
-        let file = match tree.target(&path)? {
-            Found::File(_) => true,
-            Found::Dir(_) => false,
+        let leads_to = match tree.target(&path)? {
+            Found::File(file) => Some(file),
+            Found::Dir(_) => None,
             Found::Missing(why) => {
                 let reason = why.map_or_else(|| "no such file".to_owned(), |why| format!("no such file: {why}"));
                 found.push(Broken { line, link: link.clone(), reason });
@@ -68,7 +68,9 @@ pub(crate) fn broken(
             Found::Cant(why) => bail!("{md}:{line}: {link}: can't tell where it leads: {why}"),
         };
         let Some(anchor) = anchor else { continue };
-        if !file || !Path::new(&path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+        // A symlink named `guide` that leads to `g.md` has the headings of `g.md`.
+        let is_md = |p: &str| Path::new(p).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+        if !leads_to.is_some_and(|file| is_md(&file) || is_md(&path)) {
             continue;
         }
         if !headings.contains_key(&path) {
