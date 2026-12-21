@@ -5,8 +5,10 @@
 //! A link written in Markdown is resolved as GitHub does, which doesn't follow a symlinked folder in the middle of
 //! a path (it shows the symlink where the path goes on).
 
+use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
 
 use anyhow::bail;
 
@@ -40,6 +42,41 @@ pub enum Found {
     Cant(String),
 }
 
+/// A listed path. Every read of its text goes through `text` or `borrow`, which tests count: a lookup that scans every
+/// path then shows as a count that grows with the repository (`a_link_is_found_without_scanning_every_path`).
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Key(String);
+
+impl Key {
+    fn text(&self) -> &str {
+        #[cfg(test)]
+        reads::count();
+        &self.0
+    }
+}
+
+impl Borrow<str> for Key {
+    fn borrow(&self) -> &str {
+        self.text()
+    }
+}
+
+/// Reads of listed paths' text on this thread, for tests.
+#[cfg(test)]
+mod reads {
+    use std::cell::Cell;
+
+    thread_local!(static N: Cell<u64> = const { Cell::new(0) });
+
+    pub(super) fn count() {
+        N.with(|n| n.set(n.get() + 1));
+    }
+
+    pub(super) fn take() -> u64 {
+        N.with(Cell::take)
+    }
+}
+
 /// What a lookup of one path finds.
 enum At {
     Nothing,
@@ -54,7 +91,7 @@ type More<'a> = dyn FnMut(&str) -> anyhow::Result<Vec<(String, Entry)>> + 'a;
 pub struct Tree<'a>(RefCell<Inner<'a>>);
 
 struct Inner<'a> {
-    entries: BTreeMap<String, Entry>,
+    entries: BTreeMap<Key, Entry>,
     asked: BTreeSet<String>,
     more: Option<Box<More<'a>>>,
     /// The folders from the top of the repository down to the root the paths are relative to: they start with `..` when a
@@ -65,7 +102,12 @@ struct Inner<'a> {
 impl<'a> Tree<'a> {
     /// A tree of exactly these entries.
     pub fn new(entries: impl IntoIterator<Item = (String, Entry)>) -> Self {
-        Tree(RefCell::new(Inner { entries: entries.into_iter().collect(), asked: BTreeSet::new(), more: None, prefix: Vec::new() }))
+        Tree(RefCell::new(Inner {
+            entries: entries.into_iter().map(|(path, entry)| (Key(path), entry)).collect(),
+            asked: BTreeSet::new(),
+            more: None,
+            prefix: Vec::new(),
+        }))
     }
 
     /// Asks `more` about a path the entries don't have, for a caller that listed only part of the repository.
@@ -109,7 +151,12 @@ impl<'a> Tree<'a> {
             if let Some(entry) = me.entries.get(path) {
                 return Ok(At::Entry(entry.clone()));
             }
-            if me.entries.range(dir.clone()..).next().is_some_and(|(k, _)| k.starts_with(&dir)) {
+            if me
+                .entries
+                .range::<str, _>((Bound::Included(dir.as_str()), Bound::Unbounded))
+                .next()
+                .is_some_and(|(k, _)| k.text().starts_with(&dir))
+            {
                 return Ok(At::Dir);
             }
             if me.more.is_none() || !me.asked.insert(path.to_owned()) {
@@ -117,7 +164,7 @@ impl<'a> Tree<'a> {
             }
             let ask = me.more.as_mut().expect("checked");
             let found = ask(path)?;
-            me.entries.extend(found);
+            me.entries.extend(found.into_iter().map(|(path, entry)| (Key(path), entry)));
         }
     }
 
@@ -342,6 +389,32 @@ mod tests {
         assert_eq!(t.resolve("../sub/l").unwrap(), Found::File("../o".into()));
         assert!(matches!(t.resolve("up").unwrap(), Found::Cant(_)));
         assert_eq!(t.resolve("..").unwrap(), Found::Dir("..".into()));
+    }
+
+    /// Reads of listed paths while resolving `links` links (one in ten to a folder) on a tree of `files` files.
+    fn reads_for(files: usize, links: usize) -> u64 {
+        // 100 files to a folder, so there are folders to link to.
+        let t = Tree::new((0..files).map(|i| (format!("d{}/f{i}.md", i / 100), Entry::File)));
+        reads::take();
+        for i in 0..links {
+            let n = i * 7 % files;
+            let found = if i % 10 == 0 { t.target(&format!("d{}", n / 100)) } else { t.target(&format!("d{}/f{n}.md", n / 100)) };
+            assert!(matches!(found.unwrap(), Found::File(_) | Found::Dir(_)), "{n}");
+        }
+        reads::take()
+    }
+
+    /// Never wall time: it counts how often the text of a listed path is read. A lookup that scans the paths for a link reads
+    /// them all, `files` reads a link, and the count is quadratic (#62: 62 s on 10,000 files and 100,000 links).
+    #[test]
+    fn a_link_is_found_without_scanning_every_path() {
+        for files in [1_000_usize, 10_000] {
+            let links = files * 10;
+            let reads = reads_for(files, links);
+            // Each link takes a few lookups (its folder, then itself), each one a descent of the tree: `log n` reads.
+            let bound = links as u64 * 8 * (u64::from(files.ilog2()) + 1);
+            assert!(reads <= bound, "{files} files, {links} links: {reads} reads, more than {bound}: a link scans every path");
+        }
     }
 
     #[test]
