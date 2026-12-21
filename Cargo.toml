@@ -26,6 +26,8 @@ cli = ["dep:clap"]
 anyhow = "1"
 clap = { version = "4", optional = true, default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 globset = { version = "0.4.22", default-features = false }
+# Markdown read as GitHub reads it: CommonMark with GFM's tables and footnotes. Without `html` and `getopts`: the parser alone.
+pulldown-cmark = { version = "0.13.6", default-features = false }
 regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode-perl"] }
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }

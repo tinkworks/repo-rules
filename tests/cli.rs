@@ -285,6 +285,16 @@ fn a_directory_at_the_base_is_an_error_not_new() {
     assert_eq!(code, Some(2), "{err}");
 }
 
+/// #66: `heading_ids = true` takes mdBook's `{#id}` as the anchor; without it, the rules file stays as it was.
+#[test]
+fn a_link_rule_may_take_mdbook_heading_ids() {
+    let readme = "## Config {#cfg}\n\n[id](#cfg)\n";
+    let root = repo("links-ids", &[("repo-rules.toml", LINKS), ("README.md", readme)]);
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), "README.md:3: [links] #cfg: no heading #cfg in README.md\n".into()));
+    std::fs::write(root.join("repo-rules.toml"), format!("{LINKS}heading_ids = true\n")).expect("write");
+    assert_eq!(repo_rules(&root, &["check"]).0, Some(0));
+}
+
 #[test]
 fn a_link_must_resolve_in_the_repository() {
     let rules = "[[link]]\nid = 'links'\nwhy = 'a link goes nowhere'\nfiles = ['**/*.md']\n";

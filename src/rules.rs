@@ -62,6 +62,9 @@ struct Link {
     id: String,
     why: String,
     files: Vec<String>,
+    /// Take mdBook's `## Title {#id}` as the heading's anchor `#id`. GitHub doesn't render it, so it is off by default.
+    #[serde(default)]
+    heading_ids: bool,
 }
 
 /// How to read a file as tokens.
@@ -640,7 +643,7 @@ impl Link {
         let mut looked = false;
         for path in paths.iter().filter(|p| files.is_match(p)) {
             looked = true;
-            for broken in links::broken(path, &read(path)?, tree, read)? {
+            for broken in links::broken(path, &read(path)?, tree, read, self.heading_ids)? {
                 out.problems.push(Problem {
                     at: format!("{path}:{}", broken.line),
                     id: self.id.clone(),
