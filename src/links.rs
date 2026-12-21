@@ -1,13 +1,14 @@
 //! The relative links in Markdown, checked against the repository's files and their headings.
 //!
-//! It reads links the way GitHub does: `[text](target)` and `![alt](target)` inline, `[ref]: target` definitions,
-//! outside fenced code and with inline code spans ignored. A link to another site is not checked: no network.
+//! It reads Markdown the way GitHub does, with a `CommonMark` parser: `[text](target)` and `![alt](target)` inline and
+//! `[ref]: target` definitions, never in code, HTML or a footnote. A link to another site is not checked: no network.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
 use anyhow::{Context, bail};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 
 use crate::tree::{Found, Tree};
@@ -26,12 +27,13 @@ pub(crate) struct Broken {
 /// Every relative link in the Markdown file `md` (whose text is `text`) that doesn't resolve.
 ///
 /// `tree` is what the repository has, and where its symlinks lead; `read` gives any file's text, for the headings of a
-/// linked Markdown file. A link that can't be told (it leads out of the repository, or into a submodule) is an error.
+/// linked Markdown file. With `heading_ids`, mdBook's `## Title {#id}` names its heading `#id`. A link that can't be told (it leads out of the repository, or into a submodule) is an error.
 pub(crate) fn broken(
     md: &str,
     text: &str,
     tree: &Tree<'_>,
     read: &mut (dyn FnMut(&str) -> anyhow::Result<String> + '_),
+    heading_ids: bool,
 ) -> anyhow::Result<Vec<Broken>> {
     let mut found = Vec::new();
     let mut headings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -43,7 +45,8 @@ pub(crate) fn broken(
             Some((target, anchor)) => (target, Some(anchor)),
             None => (link.as_str(), None),
         };
-        let target = unquote(target);
+        // A query (`guide.md?plain=1`) is for the server: the file is the path before it.
+        let target = unquote(target.split_once('?').map_or(target, |(path, _)| path));
         let path = if let Some(from_root) = target.strip_prefix('/') {
             normalize(from_root)
         } else if target.is_empty() {
@@ -67,7 +70,8 @@ pub(crate) fn broken(
             }
             Found::Cant(why) => bail!("{md}:{line}: {link}: can't tell where it leads: {why}"),
         };
-        let Some(anchor) = anchor else { continue };
+        // A bare `#` is the top of the page.
+        let Some(anchor) = anchor.filter(|anchor| !anchor.is_empty()) else { continue };
         // A symlink named `guide` that leads to `g.md` has the headings of `g.md`.
         let is_md = |p: &str| Path::new(p).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
         if !leads_to.is_some_and(|file| is_md(&file) || is_md(&path)) {
@@ -75,7 +79,7 @@ pub(crate) fn broken(
         }
         if !headings.contains_key(&path) {
             let text = read(&path).with_context(|| format!("read {path} for its headings"))?;
-            headings.insert(path.clone(), anchors(&text));
+            headings.insert(path.clone(), anchors(&text, heading_ids));
         }
         let want = unquote(anchor).to_lowercase();
         if !headings[&path].contains(&want) {
@@ -85,118 +89,108 @@ pub(crate) fn broken(
     Ok(found)
 }
 
-/// Every link target in `text`, with the line it is on.
+/// Every link target in `text`, with the line it starts on: inline links and images, and reference definitions, read
+/// as `CommonMark` does. A link through a definition (`[x][ref]`) is checked once, at its definition.
 fn links(text: &str) -> Vec<(usize, String)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
+    let line = |at: usize| starts.partition_point(|start| *start <= at);
     let mut found = Vec::new();
-    for (line, text) in lines_outside_code(text, true) {
-        for capture in INLINE.captures_iter(&text) {
-            found.push((line, capture[1].to_owned()));
-        }
-        if let Some(capture) = REFDEF.captures(&text) {
-            found.push((line, capture[1].to_owned()));
+    let mut events = Parser::new_ext(text, options(false)).into_offset_iter();
+    for (event, range) in events.by_ref() {
+        if let Event::Start(
+            Tag::Link { link_type: LinkType::Inline, dest_url, .. } | Tag::Image { link_type: LinkType::Inline, dest_url, .. },
+        ) = event
+        {
+            found.push((line(range.start), dest_url.into_string()));
         }
     }
+    for (_, definition) in events.reference_definitions().iter() {
+        found.push((line(definition.span.start), definition.dest.to_string()));
+    }
+    found.sort_by_key(|(line, _)| *line);
     found
 }
 
-/// The `(line, text)` of every line outside a fenced block, from 1. With `blank_code`, inline code spans
-/// are blanked first: a link written in code is no link.
-fn lines_outside_code(text: &str, blank_code: bool) -> Vec<(usize, String)> {
-    let mut lines = Vec::new();
-    let mut fence: Option<String> = None;
-    for (n, line) in (1..).zip(text.lines()) {
-        if let Some(open) = &fence {
-            if let Some(capture) = FENCE.captures(line) {
-                let run = &capture[1];
-                if run.starts_with(open.chars().next().expect("a fence has a character")) && run.len() >= open.len() {
-                    fence = None;
-                }
-            }
-            continue;
-        }
-        if let Some(capture) = FENCE.captures(line) {
-            fence = Some(capture[1].to_owned());
-            continue;
-        }
-        lines.push((n, if blank_code { blank_inline_code(line) } else { line.to_owned() }));
+/// How GitHub reads Markdown; with `heading_ids`, also mdBook's `## Title {#id}`.
+fn options(heading_ids: bool) -> Options {
+    let mut options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    if heading_ids {
+        options |= Options::ENABLE_HEADING_ATTRIBUTES;
     }
-    lines
+    options
 }
 
-/// `line` with every inline code span replaced by as many spaces.
-fn blank_inline_code(line: &str) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let (mut copied, mut i) = (0, 0);
-    while i < bytes.len() {
-        if bytes[i] != b'`' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i] == b'`' {
-            i += 1;
-        }
-        let run = i - start;
-        // A span closes at a run of exactly as many backticks.
-        let mut close = None;
-        let mut j = i;
-        while j < bytes.len() {
-            if bytes[j] == b'`' {
-                let at = j;
-                while j < bytes.len() && bytes[j] == b'`' {
-                    j += 1;
-                }
-                if j - at == run {
-                    close = Some(j);
-                    break;
-                }
-            } else {
-                j += 1;
-            }
-        }
-        if let Some(end) = close {
-            out.push_str(&line[copied..start]);
-            out.extend(std::iter::repeat_n(' ', end - start));
-            copied = end;
-            i = end;
-        }
-    }
-    out.push_str(&line[copied..]);
-    out
-}
-
-/// The anchors GitHub gives the headings of a Markdown file, and its explicit `<a id="...">`s.
-fn anchors(text: &str) -> BTreeSet<String> {
+/// The anchors GitHub gives the headings of a Markdown file, and the `id`s of its HTML (and `<a name>`). With
+/// `heading_ids`, a heading's `{#id}` is its anchor instead.
+fn anchors(text: &str, heading_ids: bool) -> BTreeSet<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut found = BTreeSet::new();
-    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    let mut previous = String::new();
-    for (_, line) in lines_outside_code(text, false) {
-        let title = HEADING.captures(&line).map(|capture| capture[2].to_owned()).or_else(|| {
-            // A setext heading: a paragraph line underlined with === or ---.
-            if SETEXT.is_match(&line) && PARAGRAPH.is_match(&previous) { Some(previous.trim().to_owned()) } else { None }
-        });
-        if let Some(title) = title {
-            let slug = slug(&title);
-            let count = seen.entry(slug.clone()).or_insert(0);
-            found.insert(if *count == 0 { slug.clone() } else { format!("{slug}-{count}") });
-            *count += 1;
+    let mut slugs = Slugger::default();
+    // The text of the heading being read, and its `{#id}`.
+    let mut heading: Option<(String, Option<String>)> = None;
+    // An image's alt text is no text of the heading: GitHub renders an `<img>`.
+    let mut images = 0_usize;
+    for event in Parser::new_ext(text, options(heading_ids)) {
+        match event {
+            Event::Start(Tag::Heading { id, .. }) => heading = Some((String::new(), id.map(|id| id.to_lowercase()))),
+            Event::End(TagEnd::Heading(_)) => match heading.take() {
+                Some((_, Some(id))) => {
+                    found.insert(id);
+                }
+                Some((title, None)) => {
+                    found.insert(slugs.slug(&title));
+                }
+                None => {}
+            },
+            Event::Start(Tag::Image { .. }) => images += 1,
+            Event::End(TagEnd::Image) => images = images.saturating_sub(1),
+            Event::Text(text) | Event::Code(text) => {
+                if let Some((title, _)) = heading.as_mut()
+                    && images == 0
+                {
+                    title.push_str(&text);
+                }
+            }
+            Event::Html(html) | Event::InlineHtml(html) if !html.trim_start().starts_with("<!--") => {
+                let html = html.to_lowercase();
+                for capture in EXPLICIT_ID.captures_iter(&html).chain(EXPLICIT_NAME.captures_iter(&html)) {
+                    if let Some(id) = capture.get(1).or_else(|| capture.get(2)) {
+                        found.insert(id.as_str().to_owned());
+                    }
+                }
+            }
+            _ => {}
         }
-        for capture in EXPLICIT.captures_iter(&line.to_lowercase()) {
-            found.insert(capture[1].to_owned());
-        }
-        previous = line;
     }
     found
 }
 
-/// GitHub's heading anchor: lowercase, markup and punctuation dropped, spaces to hyphens.
+/// GitHub's anchors for a file's headings, in order: a repeated one gets `-1`, `-2`, and so on, as github-slugger has it.
+#[derive(Default)]
+struct Slugger {
+    /// Each anchor given, and how often its heading's slug came again.
+    seen: BTreeMap<String, usize>,
+}
+
+impl Slugger {
+    fn slug(&mut self, heading: &str) -> String {
+        let base = slug(heading);
+        let mut anchor = base.clone();
+        while self.seen.contains_key(&anchor) {
+            let again = self.seen.entry(base.clone()).or_insert(0);
+            *again += 1;
+            anchor = format!("{base}-{again}");
+        }
+        self.seen.insert(anchor.clone(), 0);
+        anchor
+    }
+}
+
+/// GitHub's slug of a heading's text: lowercase, with every character dropped but letters, marks, decimal digits,
+/// connector punctuation (`_`), `-` and spaces, and each space a `-`.
 fn slug(heading: &str) -> String {
-    let text = LINK_TEXT.replace_all(heading, "$1");
-    let text = TAGS.replace_all(&text, "");
-    let text = text.replace('`', "").to_lowercase();
-    let kept: String = text.chars().filter(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' ')).collect();
-    kept.replace(' ', "-")
+    DROPPED.replace_all(&heading.to_lowercase(), "").replace(' ', "-")
 }
 
 /// Whether the link names another site (`https:`, `mailto:`, or `//host`), which is not checked.
@@ -267,20 +261,15 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
-static INLINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+["'(][^)]*)?\)"#).expect("a valid pattern"));
-static REFDEF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+.*)?$").expect("a valid pattern"));
-static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$").expect("a valid pattern"));
-static SETEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s{0,3}(=+|-+)\s*$").expect("a valid pattern"));
-static PARAGRAPH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s{0,3}[^\s#>|<*+\-=`~]").expect("a valid pattern"));
 // Lowercase first: without the `unicode-case` feature of the regex crate, `(?i)` doesn't compile. The id is
 // lowercased anyway, as GitHub compares anchors that way.
-static EXPLICIT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"<a\s+[^>]*(?:id|name)\s*=\s*["']([^"']+)["']"#).expect("a valid pattern"));
-static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s{0,3}(`{3,}|~{3,})").expect("a valid pattern"));
+static EXPLICIT_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<[a-z][a-z0-9-]*\s(?:[^>]*\s)?id\s*=\s*(?:["']([^"']+)["']|([^\s"'=<>`]+))"#).expect("a valid pattern"));
+static EXPLICIT_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<a\s(?:[^>]*\s)?name\s*=\s*(?:["']([^"']+)["']|([^\s"'=<>`]+))"#).expect("a valid pattern"));
+// github-slugger keeps `\w` but its joiners (alphabetic, marks, decimal digits, connector punctuation), `-` and space.
+static DROPPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\w\- ]|[\x{200c}\x{200d}]").expect("a valid pattern"));
 static SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z][a-zA-Z0-9+.-]*:").expect("a valid pattern"));
-static LINK_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"!?\[([^\]]*)\]\([^)]*\)").expect("a valid pattern"));
-static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").expect("a valid pattern"));
 
 #[cfg(test)]
 mod tests {
@@ -288,12 +277,17 @@ mod tests {
 
     /// Every broken link in the Markdown files of a repository given in memory.
     fn broken_in(files: &[(&str, &str)]) -> Vec<String> {
+        broken_with(files, false)
+    }
+
+    /// The same, with mdBook's heading ids on or off.
+    fn broken_with(files: &[(&str, &str)], heading_ids: bool) -> Vec<String> {
         let tree = Tree::new(files.iter().map(|(path, _)| ((*path).to_owned(), crate::tree::Entry::File)));
         let mut read =
             |path: &str| files.iter().find(|(p, _)| *p == path).map(|(_, text)| (*text).to_owned()).with_context(|| format!("no {path}"));
         let mut found = Vec::new();
         for (path, text) in files.iter().filter(|(path, _)| Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"))) {
-            for b in broken(path, text, &tree, &mut read).expect("checked") {
+            for b in broken(path, text, &tree, &mut read, heading_ids).expect("checked") {
                 found.push(format!("{path}:{}: {}: {}", b.line, b.link, b.reason));
             }
         }
@@ -343,15 +337,15 @@ mod tests {
         // The link to `README.md` goes up two folders, `docs/a` is a directory, and `#b` is no heading.
         let got = broken_in(&files);
         assert_eq!(got, ["docs/a/b.md:1: #b: no heading #b in docs/a/b.md"]);
-        let files = [("docs/a/b.md", "[file](b.md) [percent](b%2Emd) [query](../a/b.md?raw=1)\n")];
-        // A query is part of the name, as links.py has it.
-        assert_eq!(broken_in(&files)[0], "docs/a/b.md:1: ../a/b.md?raw=1: no such file");
+        let files = [("docs/a/b.md", "[file](b.md) [percent](b%2Emd) [query](../a/b.md?raw=1) [top](#) [missing](c.md?plain=1#x)\n")];
+        // A query is for the server: the file is the path before it.
+        assert_eq!(broken_in(&files), ["docs/a/b.md:1: c.md?plain=1#x: no such file"]);
     }
 
     #[test]
     fn a_heading_is_a_slug_or_an_explicit_id_and_duplicates_count() {
         let text = "# One\n\n## One\n\n<a name=\"Named\"></a>\n\nSetext\n===\n\n```\n# No\n```\n";
-        let got = anchors(text);
+        let got = anchors(text, false);
         for want in ["one", "one-1", "named", "setext"] {
             assert!(got.contains(want), "{want} in {got:?}");
         }
@@ -375,5 +369,103 @@ mod tests {
         assert_eq!(unquote("a%20b%2"), "a b%2");
         assert_eq!(unquote("%C3%A9"), "é");
         assert_eq!(unquote("%FF"), "\u{fffd}");
+    }
+
+    /// #63: each of these is broken, and none was read.
+    #[test]
+    fn a_link_over_two_lines_around_an_image_spaced_in_angle_brackets_or_nested_is_read() {
+        let text = "[wrapped link\ntext](missing-wrapped.md)\n\n\
+            [![i](missing-img.png)](docs/guide.md)\n\n\
+            [a]( missing-spaced.md )\n\n\
+            [a](<no such file.md>)\n\n\
+            [a [b [c]]](missing-nested.md)\n";
+        assert_eq!(
+            broken_in(&[("README.md", text), ("docs/guide.md", "# Guide\n")]),
+            [
+                "README.md:1: missing-wrapped.md: no such file",
+                "README.md:4: missing-img.png: no such file",
+                "README.md:6: missing-spaced.md: no such file",
+                "README.md:8: no such file.md: no such file",
+                "README.md:10: missing-nested.md: no such file",
+            ]
+        );
+    }
+
+    /// #64: code, comments, escapes and footnotes are no links, and a target may have balanced parentheses or a query.
+    #[test]
+    fn code_comments_escapes_and_footnotes_are_no_links() {
+        let text = "1. item\n\n    ```\n    [x](missing.md)\n    ```\n\n\
+            > ```\n> [x](missing.md)\n> ```\n\n\
+            Para.\n\n    [x](missing.md)\n\n\
+            <!-- [x](missing.md) -->\n\n\
+            \\[x](missing.md)\n\n\
+            Text[^1] and [a](paren_(1).md) and [b](docs/guide.md?plain=1).\n\n\
+            [^1]: Windows uses (missing.md)\n";
+        let files = [("README.md", text), ("paren_(1).md", "# P\n"), ("docs/guide.md", "# Guide\n")];
+        assert_eq!(broken_in(&files), [""; 0]);
+    }
+
+    /// Links that must keep working: references, a definition in a block quote, tables, a link in a heading.
+    #[test]
+    fn references_tables_and_quoted_definitions_are_still_read() {
+        let text = "# [Up](missing-heading.md)\n\n| a | b |\n|---|---|\n| [t](missing-table.md) | x |\n\n\
+            [used][r] and [r]\n\n[r]: missing-ref.md\n\n> [q]: missing-quoted.md\n";
+        assert_eq!(
+            broken_in(&[("README.md", text)]),
+            [
+                "README.md:1: missing-heading.md: no such file",
+                "README.md:5: missing-table.md: no such file",
+                "README.md:9: missing-ref.md: no such file",
+                "README.md:11: missing-quoted.md: no such file",
+            ]
+        );
+    }
+
+    /// #65: the anchors GitHub makes, from the heading's rendered text.
+    #[test]
+    fn every_anchor_github_makes_for_markup_code_html_unicode_and_emoji_resolves() {
+        let guide = "\u{feff}# First\n\n## _Note_\n\n## `target.<tuple>.linker`\n\n<dt id=\"dt-id\">x</dt>\n\n<h2 id=\"h2-id\">H</h2>\n\n\
+            ## Café über\n\n## 🚀 Launch\n\n## :tada: Fun\n\n## What's new? (2.0)\n\n## <code>x</code> y\n\n\
+            ## [Guide](x.md) intro\n\n## ![logo](l.png) Title\n\n## a\n\n## a\n\n## a-1\n\n## snake_case &amp; more\n";
+        let want = [
+            "first",
+            "note",
+            "targettuplelinker",
+            "dt-id",
+            "h2-id",
+            "café-über",
+            "-launch",
+            "tada-fun",
+            "whats-new-20",
+            "x-y",
+            "guide-intro",
+            "-title",
+            "a",
+            "a-1",
+            "a-1-1",
+            "snake_case--more",
+        ];
+        let readme: String = want.iter().map(|anchor| ["[x](docs/guide.md#", anchor, ")\n"].concat()).collect();
+        assert_eq!(broken_in(&[("README.md", &readme), ("docs/guide.md", guide), ("docs/x.md", ""), ("docs/l.png", "")]), [""; 0]);
+        // What GitHub doesn't make stays broken.
+        let readme = "[x](docs/guide.md#_note_) [y](docs/guide.md#targetlinker) [z](docs/guide.md#a-2) [w](docs/guide.md#logo-title)\n";
+        assert_eq!(broken_in(&[("README.md", readme), ("docs/guide.md", guide), ("docs/x.md", ""), ("docs/l.png", "")]).len(), 4);
+        // A comment's id is no anchor.
+        let commented = [("README.md", "[x](#gone)\n\n<!-- <a id=\"gone\"></a> -->\n")];
+        assert_eq!(broken_in(&commented), ["README.md:1: #gone: no heading #gone in README.md"]);
+    }
+
+    /// #66: mdBook's `{#id}` names the heading only with the option on; off, it is part of the text, as on GitHub.
+    #[test]
+    fn an_mdbook_heading_id_is_an_anchor_only_with_the_option() {
+        let files = [("README.md", "## Config {#cfg}\n\n[id](#cfg) [text](#config-cfg) [plain](#config)\n")];
+        assert_eq!(
+            broken_with(&files, false),
+            ["README.md:3: #cfg: no heading #cfg in README.md", "README.md:3: #config: no heading #config in README.md"]
+        );
+        assert_eq!(
+            broken_with(&files, true),
+            ["README.md:3: #config-cfg: no heading #config-cfg in README.md", "README.md:3: #config: no heading #config in README.md"]
+        );
     }
 }
