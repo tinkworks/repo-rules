@@ -66,6 +66,7 @@ boundary = { lints = ["rust::unsafe_op_in_unsafe_fn", "clippy::undocumented_unsa
 id = "links"
 why = "a relative link goes nowhere"
 files = ["**/*.md"]
+allow = [{ files = "website/content/**", why = "the site generator resolves these" }]
 
 [[agree]]
 id = "msrv"
@@ -139,19 +140,25 @@ Such a rule must read `**/*.rs` and `**/Cargo.toml`, and its pattern must match 
 unseen. It can't use `tokens`, as it reads Cargo.toml. An entry a crate no longer needs is a problem, like any other
 exception.
 
-A `link` reads the Markdown files it names and checks every relative link and image: the file or directory exists, and
-a `#anchor` on a Markdown file is one of its headings or the `id` of an HTML element in it (or an `<a name="...">`).
-Markdown is read with a CommonMark parser (pulldown-cmark) and GFM's tables and footnotes, as GitHub renders it: a link
-may wrap over lines, hold an image, nest brackets or be written `<in angle brackets>`, and nothing in code, an HTML
-comment, an escaped `\[` or a footnote is a link. A link through a reference (`[x][ref]`) is checked at its definition.
-An anchor is GitHub's slug (github-slugger's) of the heading's rendered text: lowercase, with markup and inline HTML tags
-dropped but the text of inline code kept, every character but letters, marks, digits, `_`, `-` and spaces dropped
-(punctuation and emoji), each space a `-`, and `-1`, `-2` for a repeated one. A query is for the server: `guide.md?plain=1`
-is `guide.md`. Links to other sites aren't fetched. A changelog fragment (`changelog.d/*.md`, but its `README.md`) is
-read from the root, where release folds it into `CHANGELOG.md`.
+A `link` reads the Markdown files it names and checks every relative link and image written in Markdown, not those in
+HTML (`<a href>`, `<img src>`): the file or directory exists, and a `#anchor` on a Markdown file is one of its headings
+or the `id` of an HTML element in it (or an `<a name="...">`). Markdown is read with a CommonMark parser
+(pulldown-cmark) and GFM's tables and footnotes, as GitHub renders it: a link may wrap over lines, hold an image, nest
+brackets or be written `<in angle brackets>`, and nothing in code, an HTML comment, an escaped `\[` or a footnote is a
+link. A link through a reference (`[x][ref]`) is checked at its definition. An anchor is GitHub's slug of the heading's
+rendered text: lowercase, with markup and inline HTML tags dropped but the text of inline code kept, a footnote as its
+number, every character but letters, marks, digits, joiners, `_`, `-` and spaces dropped (punctuation and emoji), each
+space a `-`, and `-1`, `-2` for a repeated one. An HTML heading (`<h2>`) has one too, its indentation included. A query
+is for the server: `guide.md?plain=1` is `guide.md`, and there `#L10` and `#L10-L20` are lines the file must have.
+Links to other sites aren't fetched. A changelog fragment (`changelog.d/*.md`, but its `README.md`) is read from the
+root, where release folds it into `CHANGELOG.md`.
 
 With `heading_ids = true`, a heading written `## Title {#id}`, as mdBook has it, is `#id` and its text makes no anchor.
-GitHub doesn't render `{#id}`, so it is off by default, and then `{#id}` is part of the heading's text.
+A `{.class}` or `{key=value}` there leaves the heading's text too. GitHub renders none of these, so it is off by default,
+and then they are part of the text.
+
+An `allow` entry of a `link` leaves out the files it matches, such as a site's pages, whose `/logo.svg` and `@/page.md`
+only its generator resolves. It is a problem once none of them has a broken link.
 
 A symlink to a file is read as that file, at its own path: a symlinked `x/s.md` is checked like a file with the target's text
 in `x/`, so a relative link in it resolves from `x/`, and the target is checked too, from its own folder. That is what
