@@ -65,6 +65,9 @@ struct Link {
     /// Take mdBook's `## Title {#id}` as the heading's anchor `#id`. GitHub doesn't render it, so it is off by default.
     #[serde(default)]
     heading_ids: bool,
+    /// Files whose links something else resolves, such as a site generator with roots of its own.
+    #[serde(default)]
+    allow: Vec<Allow>,
 }
 
 /// How to read a file as tokens.
@@ -640,10 +643,16 @@ fn sets(doc: &toml::Value, tool: &str, name: &str) -> bool {
 impl Link {
     fn check(&self, paths: &[String], tree: &Tree<'_>, read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
         let files = globs(&self.files)?;
+        let allow = globs(self.allow.iter().map(|a| &a.files))?;
+        let mut used = vec![false; self.allow.len()];
         let mut looked = false;
         for path in paths.iter().filter(|p| files.is_match(p)) {
             looked = true;
-            for broken in links::broken(path, &read(path)?, tree, read, self.heading_ids)? {
+            let broken = links::broken(path, &read(path)?, tree, read, self.heading_ids)?;
+            if !broken.is_empty() && excused(&allow, path, &mut used) {
+                continue;
+            }
+            for broken in broken {
                 out.problems.push(Problem {
                     at: format!("{path}:{}", broken.line),
                     id: self.id.clone(),
@@ -652,6 +661,13 @@ impl Link {
             }
         }
         ensure!(looked, "`files` matches no file");
+        for (a, _) in self.allow.iter().zip(used).filter(|(_, used)| !used) {
+            out.problems.push(Problem {
+                at: format!("allow `{}`", a.files),
+                id: self.id.clone(),
+                message: format!("no link there is broken any more; delete it ({})", a.why),
+            });
+        }
         Ok(())
     }
 }

@@ -295,6 +295,20 @@ fn a_link_rule_may_take_mdbook_heading_ids() {
     assert_eq!(repo_rules(&root, &["check"]).0, Some(0));
 }
 
+/// #60: a site's pages have links only its generator resolves; an exception that nothing needs is a problem.
+#[test]
+fn a_link_rule_may_leave_out_files_until_none_has_a_broken_link() {
+    let rules = format!("{LINKS}allow = [{{ files = 'site/**', why = 'the site resolves these' }}]\n");
+    let files = [("repo-rules.toml", &*rules), ("site/a.md", "[x](@/b.md) [y](/logo.svg)\n"), ("README.md", "[x](gone.md)\n")];
+    let root = repo("links-allow", &files);
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), "README.md:1: [links] gone.md: no such file\n".into()));
+    std::fs::write(root.join("README.md"), "").expect("write");
+    assert_eq!(repo_rules(&root, &["check"]), (Some(0), String::new()));
+    std::fs::write(root.join("site/a.md"), "").expect("write");
+    let stale = "allow `site/**`: [links] no link there is broken any more; delete it (the site resolves these)\n";
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), stale.into()));
+}
+
 #[test]
 fn a_link_must_resolve_in_the_repository() {
     let rules = "[[link]]\nid = 'links'\nwhy = 'a link goes nowhere'\nfiles = ['**/*.md']\n";
