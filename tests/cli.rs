@@ -175,6 +175,76 @@ fn an_inherited_git_dir_does_not_pick_the_repository() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("`10` here, `80` at HEAD"));
 }
 
+/// Runs `check --base HEAD` with a `git` first on PATH that writes down what it is asked. Returns the exit code and the
+/// questions, sorted: some are asked at the same time.
+#[cfg(unix)]
+fn git_launches(name: &str, root: &Path) -> (Option<i32>, Vec<String>) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-bin"));
+    let _ = std::fs::remove_dir_all(&bin);
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    let (git, log) = (bin.join("git"), bin.join("log"));
+    std::fs::write(&git, "#!/bin/sh\necho \"$*\" >>\"$GIT_LOG\"\nPATH=$REAL_PATH exec git \"$@\"\n").expect("write");
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = std::env::var_os("PATH").expect("PATH");
+    let first = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).expect("PATH");
+    let out = Command::new(env!("CARGO_BIN_EXE_repo-rules"))
+        .arg("-C")
+        .arg(root)
+        .args(["check", "--base", "HEAD"])
+        .env("PATH", first)
+        .env("REAL_PATH", path)
+        .env("GIT_LOG", &log)
+        .output()
+        .expect("run repo-rules");
+    let mut asked: Vec<String> = std::fs::read_to_string(log)
+        .expect("the log")
+        .lines()
+        .map(|line| line.split(' ').skip(2).take(2).collect::<Vec<_>>().join(" "))
+        .collect();
+    asked.sort();
+    (out.status.code(), asked)
+}
+
+/// Starting git is most of the time a check takes, so one more start is a decision: this list says so.
+#[cfg(unix)]
+#[test]
+fn git_is_started_once_for_each_question() {
+    let below = RATCHET.replace("codecov.yml", "a/b/codecov.yml");
+    let forbid = RULES.replace("**/*.rs", "a/**/*.rs");
+    let files = [
+        ("sub/repo-rules.toml", format!("{below}{forbid}")),
+        ("sub/a/b/codecov.yml", "  target: 80%\n".into()),
+        ("sub/a/x.rs", String::new()),
+    ];
+    let root = repo("launches", &files.each_ref().map(|(path, text)| (*path, text.as_str())));
+    commit(&root);
+    let (code, asked) = git_launches("launches", &root.join("sub"));
+    assert_eq!(code, Some(0));
+    let want = [
+        "cat-file blob",
+        "check-attr -z",
+        "ls-files -z",
+        "ls-files -z",
+        "ls-tree --full-tree",
+        "rev-parse --show-prefix",
+        "rev-parse --verify",
+    ];
+    assert_eq!(asked, want);
+}
+
+/// Git prints one answer a line, so a line break in a folder's name must not shift them.
+#[cfg(unix)]
+#[test]
+fn a_line_break_in_a_folders_name_does_not_move_the_root() {
+    let root = repo("line-break", &[("a\nb/repo-rules.toml", RATCHET), ("a\nb/codecov.yml", "  target: 80%\n")]);
+    commit(&root);
+    let sub = root.join("a\nb");
+    std::fs::write(sub.join("codecov.yml"), "  target: 79%\n").expect("write");
+    let (code, out, err) = repo_rules_err(&sub, &["check", "--base", "HEAD"]);
+    assert_eq!((code, out.as_str()), (Some(1), "codecov.yml:1: [coverage] `79` here, `80` at HEAD: coverage only goes up\n"), "{err}");
+}
+
 #[test]
 fn a_file_behind_a_git_filter_is_an_error_not_new() {
     // The filter isn't configured, as on a machine without Git LFS, and the same change drops the attribute.
