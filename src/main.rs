@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::thread::{self, ScopedJoinHandle};
 
 use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -64,16 +65,23 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     if let Some(id) = only.iter().find(|id| !rules.list().any(|(known, _)| known == id.as_str())) {
         bail!("no rule is called `{id}`: see `repo-rules list`");
     }
-    // A bad `--base` is an error even when no rule uses it.
-    let sha = base_rev.as_deref().map(|rev| resolve(&cli.root, rev)).transpose()?;
-    let place = Place::of(&cli.root)?;
-    let (paths, tree, skipped) = tracked(&cli.root, &place, &rules.scope(&only)?)?;
+    // Starting git costs more than most of its answers, so what doesn't depend on another answer is asked at once. The
+    // errors come out in this order whichever is first: a bad `--base` is one even when no rule uses it.
+    let scope = rules.scope(&only);
+    let (sha, place, listed) = thread::scope(|threads| {
+        let sha = base_rev.as_deref().map(|rev| threads.spawn(|| resolve(&cli.root, rev)));
+        let place = threads.spawn(|| Place::of(&cli.root));
+        let listed = scope.as_ref().ok().map(|scope| listed(&cli.root, scope));
+        (sha.map(joined), joined(place), listed)
+    });
+    let (sha, place, scope) = (sha.transpose()?, place?, scope?);
+    let (paths, tree, skipped) = tracked(&cli.root, &place, &scope, listed.context("no scope")??)?;
     let mut read = BTreeMap::new();
     let mut at_base = BTreeMap::new();
     let mut read_at_base = |path: &str| {
         let sha = sha.as_deref().context("no base")?;
         if !at_base.contains_key(path) {
-            at_base.insert(path.to_owned(), show(&cli.root, sha, path)?);
+            at_base.insert(path.to_owned(), show(&cli.root, &place, sha, path)?);
         }
         Ok(at_base[path].clone())
     };
@@ -126,6 +134,11 @@ fn git(root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// What a thread returned. If it panicked, so does this one.
+fn joined<T>(thread: ScopedJoinHandle<'_, T>) -> T {
+    thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 /// The commit `rev` names. It is never fetched: a shallow checkout may not have it.
 fn resolve(root: &Path, rev: &str) -> anyhow::Result<String> {
     let commit = format!("{rev}^{{commit}}");
@@ -136,25 +149,37 @@ fn resolve(root: &Path, rev: &str) -> anyhow::Result<String> {
 
 /// A file's text in a commit, or none if the commit doesn't have it. `path` is relative to `root`, which
 /// may be below the top of the repository.
-fn show(root: &Path, sha: &str, path: &str) -> anyhow::Result<Option<String>> {
-    let prefix = String::from_utf8(git(root, &["rev-parse", "--show-prefix"])?).context("a directory name isn't UTF-8")?;
-    let full = format!("{}{path}", prefix.trim_end_matches('\n'));
-    // From the top down: behind a symlink or a submodule the file may have existed, so it isn't new.
-    for (end, _) in full.match_indices('/').chain([(full.len(), "")]) {
-        let (part, last) = (&full[..end], end == full.len());
-        let entry = git(root, &["ls-tree", "--full-tree", "-z", sha, "--", part])?;
-        let (is_file, is_dir) = (entry.starts_with(b"100"), entry.starts_with(b"040000"));
-        if entry.is_empty() || (is_file && !last) {
-            return Ok(None);
+fn show(root: &Path, place: &Place, sha: &str, path: &str) -> anyhow::Result<Option<String>> {
+    let full = place.prefix.iter().map(String::as_str).chain([path]).collect::<Vec<_>>().join("/");
+    let entry_at = |path: &str| git(root, &["ls-tree", "--full-tree", "-z", sha, "--", path]);
+    let blob = format!("{sha}:{full}");
+    // All three at once. What the last two say, an error too, counts only once the first says that a file is there.
+    let (entry, attr, text) = thread::scope(|threads| {
+        let entry = threads.spawn(|| entry_at(&full));
+        let attr = threads.spawn(|| git(root, &["check-attr", "-z", "--source", sha, "filter", "--", path]));
+        let text = git(root, &["cat-file", "blob", &blob]);
+        (joined(entry), joined(attr), text)
+    });
+    let entry = entry?;
+    // A file there has only folders above it.
+    if !entry.starts_with(b"100") {
+        // From the top down: behind a symlink or a submodule the file may have existed, so it isn't new.
+        for (end, _) in full.match_indices('/') {
+            let part = &full[..end];
+            let above = entry_at(part)?;
+            if above.is_empty() || above.starts_with(b"100") {
+                return Ok(None);
+            }
+            ensure!(above.starts_with(b"040000"), "{part} at {sha} is a symlink, a submodule or a directory, not a file");
         }
-        ensure!(if last { is_file } else { is_dir }, "{part} at {sha} is a symlink, a submodule or a directory, not a file");
+        ensure!(entry.is_empty(), "{full} at {sha} is a symlink, a submodule or a directory, not a file");
+        return Ok(None);
     }
     // Git stores what a filter such as LFS made of the file, which needn't hold the number.
-    let attr = git(root, &["check-attr", "-z", "--source", sha, "filter", "--", path])?;
+    let attr = attr?;
     let filter = attr.split(|&b| b == 0).nth(2).context("git check-attr said nothing")?;
     ensure!(matches!(filter, b"unspecified" | b"unset"), "{full} at {sha} goes through a git filter, so it can't be compared");
-    let text = git(root, &["cat-file", "blob", &format!("{sha}:{full}")])?;
-    Ok(Some(String::from_utf8_lossy(&text).into_owned()))
+    Ok(Some(String::from_utf8_lossy(&text?).into_owned()))
 }
 
 /// Where the repository's top is, and the way down from it to the root, for reading what a symlink leads to above the root.
@@ -167,8 +192,12 @@ struct Place {
 impl Place {
     fn of(root: &Path) -> anyhow::Result<Self> {
         let text = |args: &[&str]| String::from_utf8(git(root, args)?).context("a directory name isn't UTF-8");
-        let prefix = text(&["rev-parse", "--show-prefix"])?;
-        let top = text(&["rev-parse", "--show-toplevel"])?;
+        let both = text(&["rev-parse", "--show-prefix", "--show-toplevel"])?;
+        let (prefix, top) = match both.split('\n').collect::<Vec<_>>()[..] {
+            [prefix, top, ""] => (prefix.to_owned(), top.to_owned()),
+            // A folder with a line break in its name: only alone is each answer clear.
+            _ => (text(&["rev-parse", "--show-prefix"])?, text(&["rev-parse", "--show-toplevel"])?),
+        };
         Ok(Place {
             top: PathBuf::from(top.trim_end_matches('\n')),
             prefix: prefix.trim_end().split('/').filter(|p| !p.is_empty()).map(str::to_owned).collect(),
@@ -215,8 +244,11 @@ fn listing(root: &Path, pathspecs: &[&str]) -> anyhow::Result<Vec<(String, Entry
         args.extend(pathspecs);
         git(root, &args)
     };
-    let tracked = ask(&["--cached", "--stage"])?;
-    let new = ask(&["--others", "--exclude-standard"])?;
+    let (tracked, new) = thread::scope(|threads| {
+        let new = threads.spawn(|| ask(&["--others", "--exclude-standard"]));
+        (ask(&["--cached", "--stage"]), joined(new))
+    });
+    let (tracked, new) = (tracked?, new?);
     // `<mode> <object> <stage>\t<name>`: a file in conflict has one line for each stage, and is one entry.
     let mut items: BTreeMap<&str, Option<(&str, &str)>> = BTreeMap::new();
     for item in tracked.split(|&b| b == 0).filter(|item| !item.is_empty()) {
@@ -258,10 +290,36 @@ fn listing(root: &Path, pathspecs: &[&str]) -> anyhow::Result<Vec<(String, Entry
     Ok(found)
 }
 
+/// What git lists where the scope looks: nothing if it names no files.
+fn listed(root: &Path, scope: &Scope) -> anyhow::Result<Vec<(String, Entry)>> {
+    if scope.under.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pathspecs: Vec<&str> = Vec::new();
+    // Looking for new files walks every folder git is asked about, so ask only about those the rules name.
+    if !everywhere(scope) {
+        pathspecs.extend(scope.under.iter().map(String::as_str));
+        // A name at the top makes git walk down from there and print each name as the disk has it. Asked about one
+        // folder alone, it repeats what it was asked, and where case doesn't count `CI/x` passes for a new file.
+        pathspecs.push("repo-rules.toml");
+    }
+    listing(root, &pathspecs)
+}
+
+/// Whether the scope looks in every folder.
+fn everywhere(scope: &Scope) -> bool {
+    scope.under.iter().any(String::is_empty)
+}
+
 /// The files in scope that git tracks, and new ones it doesn't ignore, so a rule also holds before `git add`; and the
 /// tree of what git lists, to follow symlinks through. A symlink to a file is a file, and one to a folder is none.
 ///  The symlinks to a folder that the scope matches are named as the third part, to say they were left out.
-fn tracked(root: &Path, place: &Place, scope: &Scope) -> anyhow::Result<(Vec<String>, Tree<'static>, Vec<String>)> {
+fn tracked(
+    root: &Path,
+    place: &Place,
+    scope: &Scope,
+    mut listed: Vec<(String, Entry)>,
+) -> anyhow::Result<(Vec<String>, Tree<'static>, Vec<String>)> {
     let prefix = place.prefix.join("/");
     // With no files in scope, a rule may still read one by name: the tree asks git about it.
     let ask = |root: &Path| {
@@ -271,20 +329,10 @@ fn tracked(root: &Path, place: &Place, scope: &Scope) -> anyhow::Result<(Vec<Str
     if scope.under.is_empty() {
         return Ok((Vec::new(), Tree::new([]).within(&prefix).asking(ask(root)), Vec::new()));
     }
-    let mut pathspecs: Vec<&str> = Vec::new();
-    // Looking for new files walks every folder git is asked about, so ask only about those the rules name.
-    let everywhere = scope.under.iter().any(String::is_empty);
-    if !everywhere {
-        pathspecs.extend(scope.under.iter().map(String::as_str));
-        // A name at the top makes git walk down from there and print each name as the disk has it. Asked about one
-        // folder alone, it repeats what it was asked, and where case doesn't count `CI/x` passes for a new file.
-        pathspecs.push("repo-rules.toml");
-    }
-    let mut listed = listing(root, &pathspecs)?;
     listed.sort_by(|a, b| a.0.cmp(&b.0));
     let tree = Tree::new(listed.clone()).within(&prefix);
     // What the listing leaves out is asked for when a symlink leads there.
-    let tree = if everywhere && place.prefix.is_empty() { tree } else { tree.asking(ask(root)) };
+    let tree = if everywhere(scope) && place.prefix.is_empty() { tree } else { tree.asking(ask(root)) };
     let (mut paths, mut skipped) = (Vec::new(), Vec::new());
     for (name, entry) in listed.iter().filter(|(name, _)| scope.has(name)) {
         // A submodule is no file. A symlink to a folder is none either; one that leads nowhere is read as a file, to say so.
