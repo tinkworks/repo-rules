@@ -89,7 +89,7 @@ fn headers(out: &mut impl BufRead) -> anyhow::Result<Option<Response>> {
         let text = text.trim_end();
         let Some(response) = &mut found else {
             // `HTTP/1.1 404 Not Found`, `HTTP/2 404`
-            let status = text.strip_prefix("HTTP/").and_then(|rest| rest.split(' ').nth(1)).and_then(|code| code.parse().ok());
+            let status = text.strip_prefix("HTTP/").and_then(|rest| rest.split_whitespace().nth(1)).and_then(|code| code.parse().ok());
             found = Some(Response { status: status.with_context(|| format!("curl printed `{text}`"))?, ..Response::default() });
             continue;
         };

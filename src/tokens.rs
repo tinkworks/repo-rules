@@ -4,6 +4,7 @@
 //! from code. Everything else is a word (letters, digits, `_`) or one character of punctuation.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use anyhow::bail;
 
@@ -13,6 +14,10 @@ pub(crate) struct Tokens<'a> {
     pub(crate) text: String,
     /// Where each token starts in `text`, and the line it is on in the file. In order.
     starts: Vec<(usize, usize)>,
+    /// Where each token is in the file, less its byte-order mark. In order, as `starts` is.
+    spans: Vec<Range<usize>>,
+    /// Where each comment is, likewise.
+    comment_spans: Vec<Range<usize>>,
     /// Each line of each comment, and the line it is on in the file. In order.
     comments: Vec<(usize, &'a str)>,
 }
@@ -23,7 +28,7 @@ impl<'a> Tokens<'a> {
         // A byte-order mark is no token, as rustc has it.
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         let b = src.as_bytes();
-        let mut out = Self { text: String::new(), starts: Vec::new(), comments: Vec::new() };
+        let mut out = Self { text: String::new(), starts: Vec::new(), spans: Vec::new(), comment_spans: Vec::new(), comments: Vec::new() };
         let (mut i, mut line, mut gap) = (0, 1, false);
         while let Some(&c) = b.get(i) {
             let rest = &src[i..];
@@ -38,12 +43,14 @@ impl<'a> Tokens<'a> {
             }
             if rest.starts_with("//") {
                 let end = rest.find('\n').unwrap_or(rest.len());
+                out.comment_spans.push(i..i + end);
                 out.comment(&rest[..end], line);
                 (i, gap) = (i + end, true);
                 continue;
             }
             if rest.starts_with("/*") {
                 let end = block_comment(rest).ok_or_else(|| anyhow::anyhow!("a comment at line {line} doesn't end"))?;
+                out.comment_spans.push(i..i + end);
                 out.comment(&rest[..end], line);
                 line += newlines(&rest[..end]);
                 (i, gap) = (i + end, true);
@@ -68,6 +75,7 @@ impl<'a> Tokens<'a> {
             }
             out.starts.push((out.text.len(), line));
             out.text.push_str(&token);
+            out.spans.push(i..i + len);
             line += newlines(&rest[..len]);
             (i, gap) = (i + len, false);
         }
@@ -94,6 +102,126 @@ impl<'a> Tokens<'a> {
     fn comment(&mut self, text: &'a str, line: usize) {
         self.comments.extend((line..).zip(text.split('\n').map(|part| part.strip_suffix('\r').unwrap_or(part))));
     }
+}
+
+/// Rust source with its comments, the items under `#[cfg(test)]` or both read as spaces. Every line stays where it was, and
+/// ends where what is left of it ends: a line that was only a comment is empty.
+pub(crate) fn without(src: &str, comments: bool, tests: bool) -> anyhow::Result<String> {
+    let body = src.strip_prefix('\u{feff}').unwrap_or(src);
+    // `src`, not `body`: this strips the mark itself, and a second one is text.
+    let tokens = Tokens::rust(src)?;
+    let mut gone = if tests { test_items(body, &tokens.spans) } else { Vec::new() };
+    if comments {
+        gone.extend(tokens.comment_spans);
+        gone.sort_unstable_by_key(|r| r.start);
+    }
+    let mut out = src[..src.len() - body.len()].to_owned();
+    let mut at = 0;
+    for r in gone {
+        // A comment in a test item is gone with it.
+        if r.start < at {
+            continue;
+        }
+        out.push_str(&body[at..r.start]);
+        for c in body[r.clone()].chars() {
+            if c == '\n' {
+                trim_line(&mut out);
+            }
+            out.push(if c == '\n' { c } else { ' ' });
+        }
+        at = r.end;
+        if matches!(body[at..].trim_start_matches('\r').chars().next(), None | Some('\n')) {
+            trim_line(&mut out);
+        }
+    }
+    out.push_str(&body[at..]);
+    Ok(out)
+}
+
+fn trim_line(out: &mut String) {
+    out.truncate(out.trim_end_matches([' ', '\t']).len());
+}
+
+/// Where the outermost items under `#[cfg(test)]` are, each from its first attribute to its closing brace or `;`. In order.
+fn test_items(src: &str, spans: &[Range<usize>]) -> Vec<Range<usize>> {
+    let tokens: Vec<&str> = spans.iter().map(|s| &src[s.clone()]).collect();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < tokens.len() {
+        let (mut item, mut test) = (i, false);
+        while let Some(len) = attribute(&tokens[item..]) {
+            test |= tokens[item..item + len] == ["#", "[", "cfg", "(", "test", ")", "]"];
+            item += len;
+        }
+        if let Some(len) = test.then_some(item).and_then(|item| item_len(&tokens[item..])) {
+            let end = item + len;
+            out.push(spans[i].start..spans[end - 1].end);
+            i = end;
+        } else {
+            i = item.max(i + 1);
+        }
+    }
+    out
+}
+
+/// How many tokens the outer attribute at the start of `tokens` has.
+fn attribute(tokens: &[&str]) -> Option<usize> {
+    if !tokens.starts_with(&["#", "["]) {
+        return None;
+    }
+    let mut depth = 0_usize;
+    for (i, token) in tokens.iter().enumerate() {
+        match *token {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// How many tokens the item at the start of `tokens` has. None if it isn't an item (a field, a statement) or has no end:
+/// then it is not known what to leave out, so nothing is.
+fn item_len(tokens: &[&str]) -> Option<usize> {
+    let mut first = 0;
+    if tokens.first() == Some(&"pub") {
+        first = 1;
+        if tokens.get(1) == Some(&"(") {
+            first = tokens.iter().position(|t| *t == ")")? + 1;
+        }
+    }
+    // Whether a brace ends the item. In a value, a type or a `use` it doesn't: only `;` does.
+    let braced = match *tokens.get(first)? {
+        "mod" | "fn" | "async" | "unsafe" | "extern" | "impl" | "struct" | "enum" | "trait" | "macro_rules" => true,
+        "const" => matches!(*tokens.get(first + 1)?, "fn" | "async" | "unsafe" | "extern" | "{"),
+        "static" | "type" | "use" => false,
+        _ => return None,
+    };
+    // How many `(`, `[` or `{` are open, and how many `<` outside them.
+    let (mut depth, mut angles) = (0_usize, 0_usize);
+    for (i, token) in tokens.iter().enumerate().skip(first) {
+        match *token {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth = depth.checked_sub(1)?;
+                // The braces in `Buf<{ N }>` are a value too.
+                let value = angles > 0 && matches!(tokens.get(i + 1), Some(&(">" | ",")));
+                if depth == 0 && braced && *token == "}" && !value {
+                    return Some(i + 1);
+                }
+            }
+            ";" if depth == 0 => return Some(i + 1),
+            "<" if depth == 0 => angles += 1,
+            // Not the arrow in `-> T`. One that closes no `<` here ends the generics this is a parameter of: not an item.
+            ">" if depth == 0 && tokens[i - 1] != "-" => angles = angles.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    None
 }
 
 fn is_word_char(c: char) -> bool {
@@ -251,6 +379,60 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_left_out_keeps_the_lines_and_what_is_around_it() {
+        let gone = |src| without(src, true, false).unwrap();
+        assert_eq!(gone("a; // one\r\n  // two\nb"), "a;\n\nb");
+        assert_eq!(gone("a/* é */b /* x\n y */ c\n/** d */"), "a       b\n      c\n");
+        assert_eq!(gone("\u{feff}// a\n\"// b\"  \n'\"' // c"), "\u{feff}\n\"// b\"  \n'\"'");
+        assert_eq!(gone("\u{feff}\u{feff}é // é\nb"), "\u{feff}\u{feff}é\nb", "only the first mark is one");
+        assert!(without("/* a", true, false).is_err());
+    }
+
+    #[test]
+    fn a_test_item_is_left_out_up_to_its_end() {
+        // What is left out is between `<<` and `>>`.
+        for marked in [
+            "a(); <<#[cfg(test)] mod tests { fn f() { \"}\"; '}'; /* } */ } }>> b();",
+            "<<#[cfg(test)]\n#[inline]\npub(crate) fn f(a: [u8; 2]) -> u8 { a[0] }>>\nfn g() {}",
+            "<<#[expect(x, reason = \"]\")] #[cfg(test)] fn f() {}>> fn g() {}",
+            "<<#[cfg(test)] mod tests;>> mod b;",
+            "<<#[cfg(test)] use a::{b, c};>> use d;",
+            "<<#[cfg(test)] const A: B = B { c: 1 }.d();>> e();",
+            "<<#[cfg(test)] pub const unsafe fn f() {}>> g();",
+            "<<#[cfg(test)] impl A<{ N }, { M }> for B { fn f() {} }>> g();",
+            "<<#[cfg(test)] fn f<T: Fn() -> B<{ N }>>() -> A<{ N }> {}>> g();",
+            "[<<#[cfg(test)] unsafe { a() }>>, unsafe { b() }]",
+            "<<#[ cfg ( test ) ] // why\nstruct A(u8);>> g();",
+            "mod a { <<#[cfg(test)] fn f() {}>> fn g() {} } <<#[cfg(test)] macro_rules! m { () => {} }>> h();",
+            // Not read as `#[cfg(test)]`, not an item, or without an end.
+            "#[cfg(any(test, a))] fn f() {}",
+            "#[cfg(not(test))] fn f() {}",
+            "#![cfg(test)] fn f() {}",
+            "\"#[cfg(test)]\"; fn f() {}",
+            "// #[cfg(test)]\nfn f() {}",
+            "struct A { #[cfg(test)] a: B, b: C } fn f() {}",
+            "fn f<#[cfg(test)] const N: usize>() { a.unwrap(); } use b;",
+            "#[cfg(test)] fn f() {",
+            "m! { #[cfg(test)] fn f } fn g() {}",
+            "#[cfg(test)]",
+            "#[cfg(test)] pub",
+            "#[cfg(test)] pub(crate",
+            "#[cfg(test",
+        ] {
+            let src = marked.replace("<<", "").replace(">>", "");
+            let (mut want, mut rest) = (Vec::new(), marked);
+            let mut at = 0;
+            while let Some((before, (item, after))) = rest.split_once("<<").and_then(|(b, r)| Some((b, r.split_once(">>")?))) {
+                want.push(at + before.len()..at + before.len() + item.len());
+                (at, rest) = (at + before.len() + item.len(), after);
+            }
+            assert_eq!(test_items(&src, &Tokens::rust(&src).unwrap().spans), want, "{marked}");
+        }
+        assert_eq!(without("a\n#[cfg(test)]\nfn f() {\n} // b\nc", false, true).unwrap(), "a\n\n\n  // b\nc");
+        assert_eq!(without("a\n#[cfg(test)]\nfn f() { // b\n}\nc // d", true, true).unwrap(), "a\n\n\n\nc");
+    }
+
+    #[test]
     fn a_comment_is_found_on_each_line_it_is_on() {
         let t = Tokens::rust("a // one\r\n/* two /* in */\n three */ b /* four */\n\"// no\"").unwrap();
         let on = |line| t.comments_on(line).collect::<Vec<_>>();
@@ -329,6 +511,10 @@ mod props {
             }
             let got = Tokens::rust(&src).unwrap_or_else(|e| panic!("case {case}: {src:?}: {e}"));
             assert_eq!(got.text, want, "case {case}: {src:?}");
+            let bare = without(&src, true, true).unwrap();
+            assert_eq!(newlines(&bare), newlines(&src), "case {case}: {src:?}");
+            let bare = Tokens::rust(&bare).unwrap();
+            assert_eq!((bare.text, bare.starts), (got.text.clone(), got.starts.clone()), "case {case}: {src:?}");
             for (at, line) in lines {
                 assert_eq!(got.line(at), line, "case {case}: {src:?} at {at}");
             }
