@@ -1,0 +1,25 @@
+# GitoxideLabs/gitoxide: 101 packages, symlinks, and three Cargo.lock.
+
+[[forbid]]
+id = "pinned-actions"
+why = "pin actions to a full commit SHA"
+files = [".github/**/*.{yml,yaml}"]
+pattern = '\buses: '
+unless = '^[\s-]*uses: +["\x27]?(?:[^@\s]+@[0-9a-f]{40}\b|\./)'
+
+[[link]]
+id = "links"
+why = "a relative link goes nowhere"
+files = ["**/*.md"]
+
+[[require]]
+id = "changelog"
+why = "every published crate has a changelog"
+dirs = ["gix", "gix-*"]
+file = "CHANGELOG.md"
+
+[[require]]
+id = "license"
+why = "every published crate carries its license"
+dirs = ["gix", "gix-*"]
+file = "LICENSE-MIT"

@@ -1,0 +1,25 @@
+# sharkdp/bat: a build script (build/main.rs), and 94 submodules.
+
+[[forbid]]
+id = "pinned-actions"
+why = "pin actions to a full commit SHA"
+files = [".github/**/*.{yml,yaml}"]
+pattern = '\buses: '
+unless = '^[\s-]*uses: +["\x27]?(?:[^@\s]+@[0-9a-f]{40}\b|\./)'
+
+[[link]]
+id = "links"
+why = "a relative link goes nowhere"
+files = ["**/*.md"]
+
+[[forbid]]
+id = "sleep"
+why = "wait on the event, not on time"
+files = ["{build,src,tests}/**/*.rs"]
+pattern = 'thread::sleep\('
+
+[[forbid]]
+id = "build-network"
+why = "a build script fetches nothing"
+files = ["build/**/*.rs"]
+pattern = '\b(?:TcpStream|reqwest|ureq|curl)\b'

@@ -1,0 +1,27 @@
+# sharkdp/fd: one crate.
+
+[[forbid]]
+id = "pinned-actions"
+why = "pin actions to a full commit SHA"
+files = [".github/**/*.{yml,yaml}"]
+pattern = '\buses: '
+unless = '^[\s-]*uses: +["\x27]?(?:[^@\s]+@[0-9a-f]{40}\b|\./)'
+
+[[link]]
+id = "links"
+why = "a relative link goes nowhere"
+files = ["**/*.md"]
+
+[[agree]]
+id = "msrv"
+why = "the README names the Rust version Cargo.toml promises"
+at = [
+    { file = "Cargo.toml", pattern = '^rust-version = "(.+)"' },
+    { file = "README.md", pattern = 'rust version \*([0-9.]+)\* or later' },
+]
+
+[[forbid]]
+id = "bare-allow"
+why = "use #[expect(lint)], which says when it is no longer needed"
+files = ["src/**/*.rs"]
+pattern = '#!?\[allow\('

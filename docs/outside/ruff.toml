@@ -1,0 +1,20 @@
+# astral-sh/ruff: a git dependency, five build scripts and two Cargo.lock.
+
+[[forbid]]
+id = "pinned-actions"
+why = "pin actions to a full commit SHA"
+files = [".github/**/*.{yml,yaml}"]
+pattern = '\buses: '
+unless = '^[\s-]*uses: +["\x27]?(?:[^@\s]+@[0-9a-f]{40}\b|\./)'
+
+[[link]]
+id = "links"
+why = "a relative link goes nowhere"
+files = ["**/*.md"]
+
+[[forbid]]
+id = "git-dependency"
+why = "a git dependency names its commit"
+files = ["**/Cargo.toml"]
+pattern = '\bgit = "'
+unless = '\brev = "[0-9a-f]{40}"'
