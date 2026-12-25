@@ -18,6 +18,8 @@ pub(crate) struct Tokens {
 impl Tokens {
     /// Reads Rust source. A string or comment that doesn't end is an error: the rest of the file would be misread.
     pub(crate) fn rust(src: &str) -> anyhow::Result<Self> {
+        // A byte-order mark is no token, as rustc has it.
+        let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         let b = src.as_bytes();
         let mut out = Self { text: String::new(), starts: Vec::new() };
         let (mut i, mut line, mut gap) = (0, 1, false);
