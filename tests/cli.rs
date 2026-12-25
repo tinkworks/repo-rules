@@ -623,6 +623,21 @@ fn every_name_in_the_map_is_a_method() {
 }
 
 #[test]
+fn every_field_has_one_line_in_the_table() {
+    let rules = "[[agree]]\nid = 'fields-listed'\nwhy = 'each field has one line in the table'\neach = 'set'\nonce = true\nat = [\n\
+        { file = 'src/state.rs', pattern = '^    pub ([a-z_]+):' },\n\
+        { file = 'src/table.rs', pattern = '^    ([a-z_]+) =>' },\n]\n";
+    let state = "pub struct S {\n    pub a: u8,\n    pub b: u8,\n}\n";
+    let table = "match f {\n    a => 1,\n    a => 2,\n    b => 3,\n    gone => 4,\n}\n";
+    let root = repo("agree-set", &[("repo-rules.toml", rules), ("src/state.rs", state), ("src/table.rs", table)]);
+    let want = "src/table.rs:3: [fields-listed] `a` again, first at src/table.rs:2: each field has one line in the table\n\
+        src/table.rs:5: [fields-listed] `gone` is missing from src/state.rs: each field has one line in the table\n";
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), want.into()));
+    std::fs::write(root.join("src/table.rs"), "    b => 3,\n    a => 1,\n").expect("write");
+    assert_eq!(repo_rules(&root, &["check"]), (Some(0), String::new()));
+}
+
+#[test]
 fn every_module_is_named_in_its_crates_map() {
     let rules = "[[mention]]\nid = 'map'\nwhy = 'describe it in MAP.md'\nfiles = ['crates/*/src/*.rs', 'crates/*/src/*/*.rs']\n\
         in = '{crate}/MAP.md'\nas = '^- `([^`]+)`'\nfrom = '{crate}/src'\nallow = [{ files = 'crates/*/src/lib.rs', why = 'the crate' }]\n";

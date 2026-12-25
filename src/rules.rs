@@ -1,7 +1,8 @@
 //! The rules file, and checking it against the files' text.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use anyhow::{Context, bail, ensure};
@@ -120,7 +121,7 @@ pub(crate) struct Allow {
 }
 
 /// One value written in several places that must be the same in all of them, or values in one place that must each
-/// be among those in the others.
+/// be among those in the others, or places that must all have the same values.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Agree {
@@ -129,7 +130,11 @@ struct Agree {
     #[serde(default)]
     each: Each,
     at: Vec<Place>,
-    /// Values of the first place that the others needn't have. Only with `each = "in"`.
+    /// No place may have a value twice. Not with `each = "same"`, where every value is the same one.
+    #[serde(default)]
+    once: bool,
+    /// Values that may be missing: with `each = "in"` those of the first place from the others, with `each = "set"` those
+    /// of any place from any other.
     #[serde(default)]
     allow: Vec<AllowValue>,
 }
@@ -143,6 +148,8 @@ enum Each {
     Same,
     /// Every value of the first place is among the values of the rest.
     In,
+    /// Every place has the values of all the others, in any order.
+    Set,
 }
 
 #[derive(Deserialize)]
@@ -446,8 +453,12 @@ impl Rules {
         for a in &rules.agree {
             ensure!(!a.at.is_empty(), "{}: needs a place to look in", a.id);
             match a.each {
-                Each::Same => ensure!(a.allow.is_empty(), "{}: `allow` excuses a value only with `each = \"in\"`", a.id),
+                Each::Same => {
+                    ensure!(a.allow.is_empty(), "{}: `allow` excuses a value only with `each = \"in\"` or `each = \"set\"`", a.id);
+                    ensure!(!a.once, "{}: `once` needs `each = \"in\"` or `each = \"set\"`: without, every value is the same one", a.id);
+                }
                 Each::In => ensure!(a.at.len() > 1, "{}: `each = \"in\"` needs a place to look in and one to look for it", a.id),
+                Each::Set => ensure!(a.at.len() > 1, "{}: `each = \"set\"` needs two places to compare", a.id),
             }
         }
         for r in &rules.require {
@@ -1073,13 +1084,15 @@ impl Agree {
         for place in &self.at {
             found.push(place.values(read)?);
         }
-        match self.each {
-            Each::Same => self.same(&found, problems),
-            Each::In => {
-                self.within(&found, problems);
-                Ok(())
-            }
+        if self.once {
+            self.repeated(&found, problems);
         }
+        match self.each {
+            Each::Same => self.same(&found, problems)?,
+            Each::In => self.excuse(self.within(&found), problems),
+            Each::Set => self.excuse(self.unshared(&found), problems),
+        }
+        Ok(())
     }
 
     /// Every value is the first one.
@@ -1101,20 +1114,63 @@ impl Agree {
         Ok(())
     }
 
-    /// Every value of the first place is among the values of the rest.
-    fn within(&self, found: &[Vec<(String, String)>], problems: &mut Vec<Problem>) {
-        let among: std::collections::BTreeSet<&str> = found[1..].iter().flatten().map(|(value, _)| value.as_str()).collect();
+    /// A place has a value once: every later one is a problem.
+    fn repeated(&self, found: &[Vec<(String, String)>], problems: &mut Vec<Problem>) {
+        for values in found {
+            let mut first = HashMap::new();
+            for (value, at) in values {
+                match first.entry(value.as_str()) {
+                    Entry::Vacant(e) => {
+                        e.insert(at);
+                    }
+                    Entry::Occupied(e) => problems.push(Problem {
+                        at: at.clone(),
+                        id: self.id.clone(),
+                        message: format!("`{value}` again, first at {}: {}", e.get(), self.why),
+                    }),
+                }
+            }
+        }
+    }
+
+    /// The values of the first place that are not among the values of the rest.
+    fn within<'a>(&self, found: &'a [Vec<(String, String)>]) -> Vec<Missing<'a>> {
+        let among: HashSet<&str> = found[1..].iter().flatten().map(|(value, _)| value.as_str()).collect();
         let mut files: Vec<&str> = self.at[1..].iter().map(|p| p.file.as_str()).collect();
         files.dedup();
+        let missing = found[0].iter().filter(|(value, _)| !among.contains(value.as_str()));
+        missing.map(|(value, at)| Missing { value, at, says: format!("is not one of the values in {}", files.join(", ")) }).collect()
+    }
+
+    /// The values that some place has and another doesn't, each where it is first found.
+    fn unshared<'a>(&self, found: &'a [Vec<(String, String)>]) -> Vec<Missing<'a>> {
+        let sets: Vec<HashSet<&str>> = found.iter().map(|values| values.iter().map(|(value, _)| value.as_str()).collect()).collect();
+        // Two places in one file are told apart by their patterns.
+        let name = |place: &Place| match self.at.iter().filter(|p| p.file == place.file).count() {
+            1 => place.file.clone(),
+            _ => format!("{} (`{}`)", place.file, place.pattern),
+        };
+        let mut seen = HashSet::new();
+        let mut missing = Vec::new();
+        for (value, at) in found.iter().flatten().filter(|(value, _)| seen.insert(value.as_str())) {
+            let lack: Vec<String> =
+                self.at.iter().zip(&sets).filter(|(_, set)| !set.contains(value.as_str())).map(|(place, _)| name(place)).collect();
+            if !lack.is_empty() {
+                missing.push(Missing { value, at, says: format!("is missing from {}", lack.join(", ")) });
+            }
+        }
+        missing
+    }
+
+    /// Reports the values that no `allow` entry lets be missing, and the entries nothing needs.
+    fn excuse(&self, missing: Vec<Missing<'_>>, problems: &mut Vec<Problem>) {
         let mut used = vec![false; self.allow.len()];
-        for (value, at) in found[0].iter().filter(|(value, _)| !among.contains(value.as_str())) {
-            match self.allow.iter().position(|a| &a.value == value) {
+        for Missing { value, at, says } in missing {
+            match self.allow.iter().position(|a| a.value == value) {
                 Some(i) => used[i] = true,
-                None => problems.push(Problem {
-                    at: at.clone(),
-                    id: self.id.clone(),
-                    message: format!("`{value}` is not one of the values in {}: {}", files.join(", "), self.why),
-                }),
+                None => {
+                    problems.push(Problem { at: at.to_owned(), id: self.id.clone(), message: format!("`{value}` {says}: {}", self.why) });
+                }
             }
         }
         for (a, _) in self.allow.iter().zip(used).filter(|(_, used)| !used) {
@@ -1125,6 +1181,13 @@ impl Agree {
             });
         }
     }
+}
+
+/// A value an `agree` finds in one place and not where else it must be.
+struct Missing<'a> {
+    value: &'a str,
+    at: &'a str,
+    says: String,
 }
 
 impl Place {
@@ -2166,6 +2229,49 @@ mod tests {
         assert_eq!(got, [not("typo", 6), "allow `swipe`: [porting] nothing needs this exception any more; delete it (old)".to_owned()]);
     }
 
+    const FIELDS: &str = "[[agree]]\nid = 'fields'\nwhy = 'one line for each'\neach = 'set'\nonce = true\nat = [\n\
+        { file = 'state.rs', pattern = '^    pub ([a-z_]+):' },\n\
+        { file = 'table.rs', pattern = '^    ([a-z_]+) =>' },\n]\n";
+
+    #[test]
+    fn places_that_are_one_set_have_the_same_values() {
+        let state = ("state.rs", "    pub a: u8,\n    pub b: u8,\n");
+        assert_eq!(check(FIELDS, &[state, ("table.rs", "    b => 1,\n    a => 2,\n")]).unwrap(), [""; 0], "in any order");
+        let files = [state, ("table.rs", "    a => 1,\n    a => 2,\n    gone => 3,\n    gone => 4,\n")];
+        let again = [
+            "table.rs:2: [fields] `a` again, first at table.rs:1: one line for each",
+            "table.rs:4: [fields] `gone` again, first at table.rs:3: one line for each",
+        ];
+        let b = "state.rs:2: [fields] `b` is missing from table.rs: one line for each";
+        let gone = "table.rs:3: [fields] `gone` is missing from state.rs: one line for each";
+        assert_eq!(check(FIELDS, &files).unwrap(), [again[0], again[1], b, gone]);
+        assert_eq!(check(&FIELDS.replace("once = true\n", ""), &files).unwrap(), [b, gone]);
+        // `allow` lets a value be missing from either side, not be there twice.
+        let allowed = format!(
+            "{FIELDS}allow = [{{ value = 'b', why = '' }}, {{ value = 'gone', why = '' }}, {{ value = 'a', why = 'old' }}, {{ value = 'x', why = 'old' }}]\n"
+        );
+        let unused = |v: &str| format!("allow `{v}`: [fields] nothing needs this exception any more; delete it (old)");
+        assert_eq!(check(&allowed, &files).unwrap(), [again[0], again[1], &unused("a"), &unused("x")]);
+    }
+
+    #[test]
+    fn a_value_names_every_place_of_the_set_that_lacks_it() {
+        let rules = "[[agree]]\nid = 's'\nwhy = 'same'\neach = 'set'\nat = [\n\
+            { file = 'a', pattern = '^x (.)' },\n{ file = 'a', pattern = '^y (.)' },\n{ file = 'b', pattern = '(.)' },\n]\n";
+        let got = check(rules, &[("a", "x 1\nx 2\ny 1\ny 3"), ("b", "1\n3")]).unwrap();
+        assert_eq!(got, ["a:2: [s] `2` is missing from a (`^y (.)`), b: same", "a:4: [s] `3` is missing from a (`^x (.)`): same"]);
+    }
+
+    #[test]
+    fn once_counts_in_each_place_of_an_in() {
+        let once = PORTING.replace("each = 'in'", "each = 'in'\nonce = true");
+        let files = |more: &'static str| [("map.md", "## Porting map\n| a | `tap` |\n"), ("methods.rs", METHODS), ("more.rs", more)];
+        assert_eq!(check(&once, &files("    \"tap\",\n")).unwrap(), [""; 0], "once in each of two places");
+        let got = check(&once, &files("    \"x\",\n    \"x\",\n    \"x\",\n")).unwrap();
+        let again = |line: u32| format!("more.rs:{line}: [porting] `x` again, first at more.rs:1: name a method that exists");
+        assert_eq!(got, [again(2), again(3)]);
+    }
+
     #[test]
     fn a_place_that_can_not_be_read_as_written_is_an_error() {
         let files = |map: &'static str, methods: &'static str| [("map.md", map), ("methods.rs", methods), ("more.rs", "    \"x\",\n")];
@@ -2177,7 +2283,9 @@ mod tests {
         for bad in [
             PORTING.replace("each = 'in'", "each = 'some'"),
             PORTING.replace("each = 'in'", "allow = [{ value = 'none', why = '' }]"),
+            PORTING.replace("each = 'in'", "once = true"),
             "[[agree]]\nid = 'a'\nwhy = ''\neach = 'in'\nat = [{ file = 'a', pattern = '(.)' }]\n".to_owned(),
+            "[[agree]]\nid = 'a'\nwhy = ''\neach = 'set'\nat = [{ file = 'a', pattern = '(.)' }]\n".to_owned(),
             format!("{PORTING}allow = [{{ value = 'none' }}]\n"),
         ] {
             assert!(Rules::parse(&bad).is_err(), "{bad}");
