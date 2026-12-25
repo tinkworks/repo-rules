@@ -16,7 +16,7 @@ To compare more than a few links, both ran with only 200 to 299 accepted. A row 
 
 **What this doesn't show.** All 71 in spectra and 104 of the 107 in auto-mobile are links to github.com, which the network of the machine
 answered with 403 for both tools. So both found and reported these links, but whether the pages exist, or have the anchor, was
-not compared. The other three are two pages that are gone (404) and one that answers 403.
+not compared there: see [Links to github.com](#links-to-githubcom). The other three are two pages that are gone (404) and one that answers 403.
 
 Both asked for the same pages: repo-rules fetched every URL that lychee did, and beyond those only the targets of redirects and
 the one link below.
@@ -36,6 +36,31 @@ its output wasn't kept, so which one is not known.
 
 Settings lychee has and these repositories use, but repo-rules doesn't have: `--remap`, `--offline` on a built site, and a GitHub token. So
 auto-mobile's second pass, over its built site, still needs lychee. Neither repository has reStructuredText, so it isn't read.
+
+## Links to github.com
+
+A later run, on 2026-12-25 with repo-rules 0.6.0 and lychee 0.24.2, had a network that reaches two repositories on github.com, repo-rules
+at 34adc03 and waaagh at 6e3e202. Any other repository still answered 403, spectra and auto-mobile among them.
+
+| Links | How many | repo-rules | lychee |
+| --- | --- | --- | --- |
+| Each anchor GitHub gives a heading, in all 117 Markdown files of the two | 592 | all good | all good |
+| `#no-such-heading` in each of those files | 117 | all broken | all broken |
+| Pages, folders, issues, releases, lines, comments and front pages, 9 of them broken | 20 | 9 broken | 8 broken |
+| The links in repo-rules' own Markdown | 28 | 10 broken, all 403 | the same 10 |
+| The links in waaagh's own Markdown | 63 | 8 broken, all 403 | the same 8 |
+
+The one difference is `src/lib.rs#L9999`: the file has fewer lines, which only repo-rules reports. One of the 9 is a folder with a `/` at
+its end, which the network's proxy refused with 400. The counts of a repository's own links are lychee's, relative links included.
+
+The anchors to expect came from GitHub and from neither tool: the `user-content-` ids in what
+`gh api -H 'Accept: application/vnd.github.html' repos/<owner>/<repo>/contents/<path>?ref=<commit>` answers. The links were written as
+`<URL>` into one Markdown file for each of the first three rows. In that folder, with `anchors = true` in the rules file:
+
+```bash
+repo-rules check --external
+lychee --include-fragments --max-retries 1 --no-progress good.md
+```
 
 ## Time and memory
 

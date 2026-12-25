@@ -849,6 +849,28 @@ fn every_rule_that_reads_by_pattern_follows_a_symlink() {
     assert!(err.contains("outside the repository"), "{err}");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_required_match_is_read_from_the_file_a_symlink_leads_to() {
+    let rules = "[[require]]\nid = 'unsafe-policy'\nwhy = 'say it'\ndirs = ['crates/*/src']\nfile = 'lib.rs'\n\
+        pattern = '^#!\\[forbid\\(unsafe_code\\)\\]|^// unsafe: \\S'\n\
+        [[require]]\nid = 'perms'\nwhy = 'least rights'\nfiles = ['.github/workflows/*.yml']\npattern = '^permissions:'\n";
+    let files = [
+        ("crates/a/src/lib.rs", "#![forbid(unsafe_code)]\n"),
+        ("crates/b/src/lib.rs", "//! Neither.\n"),
+        (".github/workflows/ci.yml", "permissions: {}\n"),
+    ];
+    let links = [("crates/c/src/lib.rs", "../../a/src/lib.rs"), ("crates/d/src/lib.rs", "../../b/src/lib.rs")];
+    let root = linked("require-match", rules, &files, &links);
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    let line =
+        |at: &str| format!("{at}/src/lib.rs:1: [unsafe-policy] no match for `^#!\\[forbid\\(unsafe_code\\)\\]|^// unsafe: \\S`: say it\n");
+    assert_eq!((code, out), (Some(1), line("crates/b") + &line("crates/d")), "{err}");
+    write(&root, ".github/workflows/new.yml", "on: push\n");
+    let (code, out) = repo_rules(&root, &["check", "--rule", "perms"]);
+    assert_eq!((code, out.as_str()), (Some(1), ".github/workflows/new.yml:1: [perms] no match for `^permissions:`: least rights\n"));
+}
+
 // Review of the symlink change: what a symlink that leads nowhere must not pass for, and the paths that must not leave.
 
 #[cfg(unix)]

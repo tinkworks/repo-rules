@@ -164,28 +164,46 @@ struct AllowValue {
     why: String,
 }
 
-/// A file that every matching folder has, in it or in a folder above it.
+/// A file that every matching folder has, in it or in a folder above it; or lines that every matching file holds.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Require {
     id: String,
     why: String,
-    /// Globs of the folders to check. A folder counts when it holds a file itself.
+    /// Globs of the folders to check. A folder counts when it holds a file itself. Not with `files`.
+    #[serde(default)]
     dirs: Vec<String>,
-    /// The name of the file each must have.
-    file: String,
+    /// The name of the file each of `dirs` must have.
+    file: Option<String>,
+    /// Globs of the files to check, in place of `dirs` and `file`. Needs `pattern`.
+    #[serde(default)]
+    files: Vec<String>,
+    /// The file must hold a line that matches this, or for each of several, one that matches it.
+    pattern: Option<Strings>,
+    /// A file is also fine when a line of it matches this: a reason in a comment. With `tokens`, only comments count.
+    excuse: Option<String>,
+    /// Match the file's tokens instead of its lines.
+    tokens: Option<Lexer>,
     /// A folder above also counts, up to and including the nearest one with one of these names.
     #[serde(default)]
     up_to: Vec<String>,
     #[serde(default)]
-    allow: Vec<AllowDirs>,
+    allow: Vec<AllowRequire>,
 }
 
+/// An exception to a `require`: `dirs` or `files`, whichever the rule has.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AllowDirs {
-    dirs: String,
+struct AllowRequire {
+    dirs: Option<String>,
+    files: Option<String>,
     why: String,
+}
+
+impl AllowRequire {
+    fn glob(&self) -> &str {
+        self.dirs.as_deref().or(self.files.as_deref()).unwrap_or_default()
+    }
 }
 
 /// Files that a document must name, and names in it that must be files.
@@ -221,18 +239,18 @@ struct Exist {
     #[serde(rename = "as")]
     name: String,
     /// The folders a name may be in, tried in turn; the rule's `from` if not given. May use `{crate}`.
-    from: Option<Folders>,
+    from: Option<Strings>,
 }
 
-/// One folder, or several.
+/// One string, or several.
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Folders {
+enum Strings {
     One(String),
     Many(Vec<String>),
 }
 
-impl Folders {
+impl Strings {
     fn list(&self) -> &[String] {
         match self {
             Self::One(one) => std::slice::from_ref(one),
@@ -397,9 +415,12 @@ impl Rules {
         }
         let files = rules.forbid.iter().flat_map(|r| r.files.iter().map(|f| (&r.id, f)));
         let links = rules.link.iter().flat_map(|r| r.files.iter().map(|f| (&r.id, f)));
-        let dirs = rules.require.iter().flat_map(|r| r.dirs.iter().chain(r.allow.iter().map(|a| &a.dirs)).map(|d| (&r.id, d)));
+        let required = rules.require.iter().flat_map(|r| {
+            let allow = r.allow.iter().flat_map(|a| a.dirs.iter().chain(&a.files));
+            r.dirs.iter().chain(&r.files).chain(allow).map(|g| (&r.id, g))
+        });
         let named = rules.mention.iter().flat_map(|r| r.files.iter().chain([&r.doc]).chain(r.from()).map(|f| (&r.id, f)));
-        for (id, file) in files.chain(links).chain(dirs).chain(named).chain(rules.ratchet.iter().map(|r| (&r.id, &r.file))) {
+        for (id, file) in files.chain(links).chain(required).chain(named).chain(rules.ratchet.iter().map(|r| (&r.id, &r.file))) {
             let path = file.strip_prefix('!').unwrap_or(file);
             ensure!(!path.split('/').any(|part| part == ".."), "{id}: `{file}` leads out of the folder being checked");
         }
@@ -430,10 +451,7 @@ impl Rules {
             }
         }
         for r in &rules.require {
-            ensure!(!r.dirs.is_empty(), "{}: `dirs` needs a glob", r.id);
-            for name in std::iter::once(&r.file).chain(&r.up_to) {
-                ensure!(plain(name), "{}: `{name}` is not the name of one file or folder", r.id);
-            }
+            r.config().with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in &rules.mention {
             r.config().with_context(|| format!("rule `{}`", r.id))?;
@@ -445,7 +463,10 @@ impl Rules {
     fn lists(&self) -> impl Iterator<Item = (&str, &'static str, &[String])> {
         let forbid = self.forbid.iter().map(|r| (r.id.as_str(), "files", r.files.as_slice()));
         let link = self.link.iter().map(|r| (r.id.as_str(), "files", r.files.as_slice()));
-        let require = self.require.iter().map(|r| (r.id.as_str(), "dirs", r.dirs.as_slice()));
+        let require = self.require.iter().map(|r| {
+            let (key, globs) = r.looks_at();
+            (r.id.as_str(), key, globs)
+        });
         let mention = self.mention.iter().map(|r| (r.id.as_str(), "files", r.files.as_slice()));
         forbid.chain(link).chain(require).chain(mention)
     }
@@ -492,10 +513,15 @@ impl Rules {
             scope.files.push(r.file.clone());
             scope.under.push(r.file.clone());
         }
-        // The folders' own files, and the required file in the folders above them.
+        // The files themselves; or the folders' own files, and the required file in the folders above them.
         for r in self.require.iter().filter(|r| on(&r.id)) {
+            let Some(file) = &r.file else {
+                scope.globs.push(Globs::new(&r.files).with_context(|| format!("rule `{}`", r.id))?);
+                scope.under.extend(included(&r.files).map(folder));
+                continue;
+            };
             scope.dirs.push(Globs::new(&r.dirs).with_context(|| format!("rule `{}`", r.id))?);
-            scope.names.push(r.file.clone());
+            scope.names.push(file.clone());
             for glob in included(&r.dirs) {
                 // A folder above, up to a root the glob names, may hold the file.
                 let folder = folder(glob);
@@ -575,7 +601,7 @@ impl Rules {
         }
         for r in self.require.iter().filter(|r| on(&r.id)) {
             let files = r.files(paths, tree, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
-            r.check(&files, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
+            r.check(&files, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.mention.iter().filter(|r| on(&r.id)) {
             let files = Globs::new(&r.files).and_then(|g| real_files(paths, tree, &r.id, |p| g.is_match(p), &mut out.problems));
@@ -586,7 +612,7 @@ impl Rules {
     }
 }
 
-/// The files among `paths` for a rule that reads none of them. Of those it `names`, a symlink counts only where it leads to
+/// The files among `paths` for a rule that asks which files there are. Of those it `names`, a symlink counts only where it leads to
 /// a file, and one that doesn't is a problem of the rule, said once. One that can't be judged (it leaves the repository)
 /// is an error.
 fn real_files(
@@ -1179,34 +1205,188 @@ impl Ratchet {
     }
 }
 
+/// What a `require` asks of a file's text.
+struct Holds {
+    patterns: Vec<Regex>,
+    excuse: Option<Regex>,
+    tokens: Option<Lexer>,
+}
+
+/// What a file lacks of what it must hold.
+enum Lack {
+    Nothing,
+    /// Something, but a line says why.
+    Excused,
+    /// These patterns match nothing in it, written for a message.
+    Patterns(String),
+}
+
+impl Holds {
+    fn lack(&self, path: &str, text: &str) -> anyhow::Result<Lack> {
+        let lacking = |found: &dyn Fn(&Regex) -> bool| -> Vec<String> {
+            self.patterns.iter().filter(|p| !found(p)).map(|p| format!("`{}`", p.as_str())).collect()
+        };
+        let any_line = |p: &Regex| lines_of(text).any(|(_, line)| p.is_match(line));
+        let (lacks, excused) = match self.tokens {
+            None => (lacking(&any_line), self.excuse.as_ref().is_some_and(any_line)),
+            Some(Lexer::Rust) => {
+                let tokens = Tokens::rust(text).with_context(|| format!("reading {path} as Rust tokens"))?;
+                let excused = self.excuse.as_ref().is_some_and(|e| tokens.comments().any(|c| e.is_match(c)));
+                (lacking(&|p| p.is_match(&tokens.text)), excused)
+            }
+        };
+        Ok(match (lacks.is_empty(), excused) {
+            (true, _) => Lack::Nothing,
+            (false, true) => Lack::Excused,
+            (false, false) => Lack::Patterns(lacks.join(", ")),
+        })
+    }
+}
+
 impl Require {
+    /// The key that says where the rule looks, and its globs.
+    fn looks_at(&self) -> (&'static str, &[String]) {
+        if self.file.is_some() { ("dirs", &self.dirs) } else { ("files", &self.files) }
+    }
+
+    /// What the rule must be, checked once when the rules are read.
+    fn config(&self) -> anyhow::Result<()> {
+        if let Some(file) = &self.file {
+            ensure!(self.files.is_empty(), "`files` says which files to check, so it can't have `file`");
+            ensure!(!self.dirs.is_empty(), "`dirs` needs a glob");
+            for name in std::iter::once(file).chain(&self.up_to) {
+                ensure!(plain(name), "`{name}` is not the name of one file or folder");
+            }
+        } else {
+            ensure!(self.dirs.is_empty(), "`dirs` needs `file`, the name of the file each folder must have");
+            ensure!(!self.files.is_empty(), "needs `dirs` and `file`, or `files` and `pattern`");
+            ensure!(self.pattern.is_some(), "`files` needs a `pattern` that each file must hold");
+            ensure!(self.up_to.is_empty(), "`up-to` is for `dirs`");
+        }
+        ensure!(
+            self.pattern.is_some() || (self.excuse.is_none() && self.tokens.is_none()),
+            "`excuse` and `tokens` say how to read a file for `pattern`, and there is none"
+        );
+        let (key, _) = self.looks_at();
+        for a in &self.allow {
+            let (same, other) = if key == "dirs" { (&a.dirs, &a.files) } else { (&a.files, &a.dirs) };
+            ensure!(same.is_some() && other.is_none(), "an `allow` entry needs `{key}`, as the rule has");
+        }
+        Ok(())
+    }
+
+    /// What each file must hold, if the rule says so.
+    fn holds(&self) -> anyhow::Result<Option<Holds>> {
+        let Some(patterns) = &self.pattern else { return Ok(None) };
+        let patterns = patterns.list().iter().map(|p| Regex::new(p)).collect::<Result<Vec<_>, _>>()?;
+        let excuse = self.excuse.as_deref().map(Regex::new).transpose()?;
+        ensure!(!patterns.is_empty(), "`pattern` is an empty list");
+        // It would hold for about any file, so the rule would check nothing.
+        if let Some(p) = patterns.iter().find(|p| p.is_match("")) {
+            bail!("`pattern` `{}` matches an empty line", p.as_str());
+        }
+        ensure!(!excuse.as_ref().is_some_and(|e| e.is_match("")), "`excuse` matches an empty line");
+        Ok(Some(Holds { patterns, excuse, tokens: self.tokens }))
+    }
+
     /// The files among `paths`, without the symlinks that are no file. One in a folder `dirs` leaves out is not the rule's
     /// business, so it is no problem and no error there; it just isn't the file for a folder below.
     fn files(&self, paths: &[String], tree: &Tree<'_>, problems: &mut Vec<Problem>) -> anyhow::Result<Vec<String>> {
+        let Some(file) = &self.file else {
+            let files = Globs::new(&self.files)?;
+            return real_files(paths, tree, &self.id, |p| files.is_match(p), problems);
+        };
         let dirs = Globs::new(&self.dirs)?;
         let mut judged = Vec::with_capacity(paths.len());
         for path in paths {
             let (dir, name) = split(path);
-            if name == self.file && dirs.leaves_out(dir) && tree.is_symlink(path)? && !matches!(tree.why_not_file(path), Ok(None)) {
+            if name == file && dirs.leaves_out(dir) && tree.is_symlink(path)? && !matches!(tree.why_not_file(path), Ok(None)) {
                 continue;
             }
             judged.push(path.clone());
         }
-        real_files(&judged, tree, &self.id, |p| split(p).1 == self.file, problems)
+        real_files(&judged, tree, &self.id, |p| split(p).1 == file, problems)
     }
 
-    fn check(&self, paths: &[String], problems: &mut Vec<Problem>) -> anyhow::Result<()> {
+    fn check(&self, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
+        let allow = globs(self.allow.iter().map(AllowRequire::glob))?;
+        let holds = self.holds()?;
+        let mut used = vec![false; self.allow.len()];
+        // Whether an entry excuses this folder or file, which breaks the rule.
+        let mut allowed = |path: &str| {
+            let entries = allow.matches(path);
+            for &i in &entries {
+                used[i] = true;
+            }
+            !entries.is_empty()
+        };
+        let mut excused = 0;
+        let mut lack = |path: &str| -> anyhow::Result<Option<String>> {
+            let Some(holds) = &holds else { return Ok(None) };
+            Ok(match holds.lack(path, &read(path)?)? {
+                Lack::Nothing => None,
+                Lack::Excused => {
+                    excused += 1;
+                    None
+                }
+                Lack::Patterns(patterns) => Some(patterns),
+            })
+        };
+        let problem = |at: String, lacks: &str| Problem { at, id: self.id.clone(), message: format!("no {lacks}: {}", self.why) };
+        if let Some(file) = &self.file {
+            self.check_dirs(file, paths, &mut lack, &mut allowed, |at, lacks| out.problems.push(problem(at, lacks)))?;
+        } else {
+            let files = Globs::new(&self.files)?;
+            let mut looked = false;
+            for path in paths.iter().filter(|p| files.is_match(p)) {
+                looked = true;
+                if let Some(patterns) = lack(path)?
+                    && !allowed(path)
+                {
+                    out.problems.push(problem(format!("{path}:1"), &format!("match for {patterns}")));
+                }
+            }
+            // A rule that looks at nothing would pass forever.
+            ensure!(looked, "`files` matches no file");
+        }
+        if excused > 0 {
+            out.notes.push(format!("[{}] `excuse` let {excused} file(s) through", self.id));
+        }
+        let has = match (&self.file, &self.pattern) {
+            (Some(file), None) => format!("folder there has {file}"),
+            (Some(file), Some(_)) => format!("folder there has {file} with a match for `pattern`"),
+            (None, _) => "file there has a match for `pattern`".to_owned(),
+        };
+        for (a, _) in self.allow.iter().zip(used).filter(|(_, used)| !used) {
+            out.problems.push(Problem {
+                at: format!("allow `{}`", a.glob()),
+                id: self.id.clone(),
+                message: format!("every {has} now, or is gone; delete it ({})", a.why),
+            });
+        }
+        Ok(())
+    }
+
+    /// Each folder has `file`, and `lack` finds nothing that the nearest one lacks. `report` gets where, and what is missing.
+    fn check_dirs(
+        &self,
+        file: &str,
+        paths: &[String],
+        lack: &mut dyn FnMut(&str) -> anyhow::Result<Option<String>>,
+        allowed: &mut dyn FnMut(&str) -> bool,
+        mut report: impl FnMut(String, &str),
+    ) -> anyhow::Result<()> {
         let dirs = Globs::new(&self.dirs)?;
-        let allow = globs(self.allow.iter().map(|a| &a.dirs))?;
         let mut held = std::collections::BTreeSet::new();
         let mut has = std::collections::BTreeSet::new();
         for (dir, name) in paths.iter().map(|p| split(p)) {
             held.insert(dir);
-            if name == self.file {
+            if name == file {
                 has.insert(dir);
             }
         }
-        let mut used = vec![false; self.allow.len()];
+        // What each file read lacks, and whether that was reported: several folders may share one file above them.
+        let mut judged = std::collections::BTreeMap::new();
         let mut looked = false;
         // The top of the repository has no name, so no glob can name it.
         for dir in held.into_iter().filter(|d| !d.is_empty() && dirs.is_match(d)) {
@@ -1214,31 +1394,25 @@ impl Require {
             let parts: Vec<&str> = dir.split('/').collect();
             // The nearest root at or above the folder; with none, the folder alone.
             let root = parts.iter().rposition(|part| self.up_to.iter().any(|u| u == part)).map_or(parts.len(), |i| i + 1);
-            if (root..=parts.len()).any(|n| has.contains(parts[..n].join("/").as_str())) {
-                continue;
-            }
-            let allowed = allow.matches(dir);
-            for &i in &allowed {
-                used[i] = true;
-            }
-            if allowed.is_empty() {
+            let nearest = (root..=parts.len()).rev().map(|n| parts[..n].join("/")).find(|d| has.contains(d.as_str()));
+            if let Some(nearest) = nearest {
+                let path = format!("{nearest}/{file}");
+                if !judged.contains_key(&path) {
+                    judged.insert(path.clone(), (lack(&path)?, false));
+                }
+                if let Some((Some(patterns), reported)) = judged.get_mut(&path)
+                    && !allowed(dir)
+                    && !std::mem::replace(reported, true)
+                {
+                    report(format!("{path}:1"), &format!("match for {patterns}"));
+                }
+            } else if !allowed(dir) {
                 let above = if root < parts.len() { format!(" or above it, up to {}", parts[..root].join("/")) } else { String::new() };
-                problems.push(Problem {
-                    at: dir.to_owned(),
-                    id: self.id.clone(),
-                    message: format!("no {}{above}: {}", self.file, self.why),
-                });
+                report(dir.to_owned(), &format!("{file}{above}"));
             }
         }
         // A rule that looks at nothing would pass forever.
         ensure!(looked, "`dirs` matches no folder that holds a file");
-        for (a, _) in self.allow.iter().zip(used).filter(|(_, used)| !used) {
-            problems.push(Problem {
-                at: format!("allow `{}`", a.dirs),
-                id: self.id.clone(),
-                message: format!("every folder there has {} now, or is gone; delete it ({})", self.file, a.why),
-            });
-        }
         Ok(())
     }
 }
@@ -1278,7 +1452,7 @@ fn missing(n: &Named, tree: &Tree<'_>) -> anyhow::Result<Option<String>> {
 impl Mention {
     /// Every folder the rule reads a name relative to, as written.
     fn from(&self) -> impl Iterator<Item = &String> {
-        let exist = self.exist.iter().flat_map(|e| e.from.as_ref().map_or(&[][..], Folders::list));
+        let exist = self.exist.iter().flat_map(|e| e.from.as_ref().map_or(&[][..], Strings::list));
         self.from.iter().chain(exist)
     }
 
@@ -2264,6 +2438,132 @@ pattern = '\bunsafe\s*\{|\bunsafe_code\b'
         assert!(!scope.has("a/f") && !scope.has("crates/b/f"));
         let up = Rules::parse(&PROVENANCE.replace("'**/testdata', '**/testdata/**'", "'crates/testdata/a/**'")).unwrap();
         assert_eq!(up.scope(&[]).unwrap().under, ["crates/testdata"], "the root the folder's file may be in");
+    }
+
+    /// The case the issue gives.
+    const POLICY: &str = "[[require]]\nid = 'unsafe-policy'\nwhy = 'say it'\ndirs = ['crates/*/src']\nfile = 'lib.rs'\n\
+        pattern = '^#!\\[forbid\\(unsafe_code\\)\\]|^// unsafe: \\S'\n";
+    const NO_MATCH: &str = "[unsafe-policy] no match for `^#!\\[forbid\\(unsafe_code\\)\\]|^// unsafe: \\S`: say it";
+
+    #[test]
+    fn a_required_file_holds_a_line_that_matches() {
+        let files = [
+            ("crates/a/src/lib.rs", "\u{feff}#![forbid(unsafe_code)]\n"),
+            ("crates/b/src/lib.rs", "//! Docs.\n// unsafe:\n"),
+            ("crates/c/src/lib.rs", "//! Docs.\n// unsafe: mmap\n"),
+            ("crates/d/src/lib.rs", ""),
+            ("crates/d/src/other.rs", "#![forbid(unsafe_code)]"),
+        ];
+        assert_eq!(
+            check(POLICY, &files).unwrap(),
+            [format!("crates/b/src/lib.rs:1: {NO_MATCH}"), format!("crates/d/src/lib.rs:1: {NO_MATCH}")]
+        );
+        let got = check(POLICY, &[("crates/a/src/main.rs", "#![forbid(unsafe_code)]")]).unwrap();
+        assert_eq!(got, ["crates/a/src: [unsafe-policy] no lib.rs: say it"], "the file must still be there");
+    }
+
+    #[test]
+    fn every_matching_file_holds_a_line_that_matches_each_pattern() {
+        let rules = "[[require]]\nid = 'sh'\nwhy = 'fail early'\nfiles = ['**/*.sh', '!gen/**']\npattern = ['^set -eu', 'pipefail']\n";
+        let files = [
+            ("a.sh", "set -euo pipefail"),
+            ("b/c.sh", "#!/bin/sh\nset -eu\n"),
+            ("d.sh", ""),
+            ("e.sh", "set -eu\nset -o pipefail"),
+            ("gen/f.sh", ""),
+            ("g.md", ""),
+        ];
+        let got = check(rules, &files).unwrap();
+        assert_eq!(
+            got,
+            ["b/c.sh:1: [sh] no match for `pipefail`: fail early", "d.sh:1: [sh] no match for `^set -eu`, `pipefail`: fail early"]
+        );
+        assert!(check(rules, &[("g.md", ""), ("gen/f.sh", "")]).is_err(), "no file to check");
+        let scope = Rules::parse(&rules.replace("**/*.sh", "bin/*.sh")).unwrap().scope(&[]).unwrap();
+        assert_eq!(scope.under, ["bin"]);
+        assert!(scope.has("bin/a.sh") && !scope.has("bin/a.md") && !scope.has("gen/f.sh"));
+    }
+
+    #[test]
+    fn a_required_match_can_span_lines_with_tokens_and_a_comment_excuses() {
+        let rules = "[[require]]\nid = 'lints'\nwhy = 'w'\nfiles = ['*.rs']\ntokens = 'rust'\nexcuse = '^// lints: \\S'\n\
+            pattern = ['#!\\[deny\\([^)]*\\bclippy::a\\b', '#!\\[deny\\([^)]*\\bclippy::b\\b']\n";
+        let got = |src: &str| {
+            let got = run(rules, &[("a.rs", src)], None).unwrap();
+            (got.problems.len(), got.notes)
+        };
+        assert_eq!(got("//! Docs.\n#![deny(\n    clippy::a, // why\n    clippy::b,\n)]\n"), (0, vec![]));
+        assert_eq!(got("#![deny(clippy::a)]"), (1, vec![]));
+        assert_eq!(got("// #![deny(clippy::a, clippy::b)]"), (1, vec![]), "commented out");
+        assert_eq!(got("fn f() {}\n// lints: generated"), (0, vec!["[lints] `excuse` let 1 file(s) through".to_owned()]));
+        assert_eq!(got("const S: &str = \"\n// lints: no\";"), (1, vec![]), "a string is no comment");
+        assert_eq!(got("#![deny(clippy::a, clippy::b)]\n// lints: more"), (0, vec![]), "nothing to excuse");
+        assert!(check(rules, &[("a.rs", "\"open")]).is_err(), "can't read it, so can't say");
+        // Without tokens, any line excuses.
+        let lines = rules.replace("tokens = 'rust'\n", "");
+        assert_eq!(check(&lines, &[("a.rs", "x\n// lints: old")]).unwrap(), [""; 0]);
+    }
+
+    #[test]
+    fn an_exception_to_a_required_match_goes_stale() {
+        let rules = format!("{POLICY}allow = [{{ dirs = 'crates/b/*', why = 'old' }}]\n");
+        assert_eq!(check(&rules, &[("crates/b/src/lib.rs", "")]).unwrap(), [""; 0]);
+        let got = check(&rules, &[("crates/b/src/lib.rs", "// unsafe: mmap")]).unwrap();
+        let stale =
+            "allow `crates/b/*`: [unsafe-policy] every folder there has lib.rs with a match for `pattern` now, or is gone; delete it (old)";
+        assert_eq!(got, [stale]);
+
+        let rules = "[[require]]\nid = 'sh'\nwhy = 'w'\nfiles = ['*.sh']\npattern = 'set -e'\nallow = [{ files = 'a.sh', why = 'old' }]\n";
+        assert_eq!(check(rules, &[("a.sh", ""), ("b.sh", "")]).unwrap(), ["b.sh:1: [sh] no match for `set -e`: w"]);
+        let stale = "allow `a.sh`: [sh] every file there has a match for `pattern` now, or is gone; delete it (old)";
+        assert_eq!(check(rules, &[("a.sh", "set -e")]).unwrap(), [stale]);
+        assert_eq!(check(rules, &[("b.sh", "set -e")]).unwrap(), [stale]);
+    }
+
+    #[test]
+    fn folders_that_share_a_file_above_them_report_it_once() {
+        let rules = format!("{PROVENANCE}pattern = '\"source\"'\n");
+        let files = [
+            ("a/testdata/provenance.jsonc", "{}"),
+            ("a/testdata/x/f", ""),
+            ("a/testdata/y/f", ""),
+            ("a/testdata/y/provenance.jsonc", "\"source\""),
+        ];
+        let found = "a/testdata/provenance.jsonc:1: [prov] no match for `\"source\"`: say where it came from";
+        assert_eq!(check(&rules, &files).unwrap(), [found], "the nearest file is the one a folder has");
+        // Another folder still needs the line that one is excused from.
+        let some = format!("{rules}allow = [{{ dirs = 'a/testdata', why = 'old' }}]\n");
+        assert_eq!(check(&some, &files).unwrap(), [found]);
+        let all = format!("{rules}allow = [{{ dirs = 'a/{{testdata,testdata/x}}', why = 'old' }}]\n");
+        assert_eq!(check(&all, &files).unwrap(), [""; 0]);
+    }
+
+    #[test]
+    fn a_required_match_must_be_able_to_check() {
+        let files = "[[require]]\nid = 'r'\nwhy = ''\nfiles = ['*']\npattern = 'x'\n";
+        assert!(Rules::parse(files).is_ok());
+        for bad in [
+            "[[require]]\nid = 'r'\nwhy = ''\npattern = 'x'\n",
+            "[[require]]\nid = 'r'\nwhy = ''\ndirs = ['a']\npattern = 'x'\n",
+            "[[require]]\nid = 'r'\nwhy = ''\nfiles = ['*']\n",
+            "[[require]]\nid = 'r'\nwhy = ''\ndirs = ['a']\nfile = 'f'\ntokens = 'rust'\n",
+            "[[require]]\nid = 'r'\nwhy = ''\ndirs = ['a']\nfile = 'f'\nexcuse = 'x'\n",
+            &format!("{files}dirs = ['a']\n"),
+            &format!("{files}file = 'f'\n"),
+            &format!("{files}up-to = ['a']\n"),
+            &format!("{files}allow = [{{ dirs = 'a', why = '' }}]\n"),
+            &format!("{files}allow = [{{ why = '' }}]\n"),
+            &format!("{files}allow = [{{ files = '../a', why = '' }}]\n"),
+            &format!("{POLICY}allow = [{{ files = 'a', why = '' }}]\n"),
+            &files.replace("'*'", "'../*'"),
+            &files.replace("'*'", "'!a'"),
+        ] {
+            assert!(Rules::parse(bad).is_err(), "{bad}");
+        }
+        for bad in ["''", "'x*'", "'('", "[]", "['x', '']"] {
+            assert!(check(&files.replace("'x'", bad), &[("f", "x")]).is_err(), "{bad}");
+        }
+        assert!(check(&format!("{files}excuse = 'y*'\n"), &[("f", "x")]).is_err());
     }
 
     const CRATE_MAP: &str = "[[mention]]\nid = 'map'\nwhy = 'describe it'\nfiles = ['crates/*/src/*.rs', 'crates/*/src/*/*.rs']\n\
