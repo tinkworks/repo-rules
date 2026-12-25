@@ -521,7 +521,7 @@ static UNSEEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!("(?:{})|(?:{raw})", COMMENT.as_str())).expect("a valid pattern")
 });
 static ATTRIBUTE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"#).expect("a valid pattern"));
+    LazyLock::new(|| Regex::new(r#"([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`][^\s"'<>`]*)))?"#).expect("a valid pattern"));
 static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\b[hH][tT][tT][pP][sS]?://[^\s<>"`]+"#).expect("a valid pattern"));
 static HEADING_START: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^<h[1-6][\s>]").expect("a valid pattern"));
 static HEADING_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^</h[1-6][\s>]").expect("a valid pattern"));
@@ -814,6 +814,8 @@ mod tests {
             Text <IMG SRC=https://b.com/i.png> and <link href=\"https://no.com\">\n";
         assert_eq!(found("a.md", text, true, false), ["2 https://a.com/?x&y", "6 https://b.com/i.png"]);
         assert_eq!(found("a.md", text, false, false), [""; 0]);
+        // A value without quotes goes on to the next space, as in a browser.
+        assert_eq!(found("a.html", "<a href=https://a.com/?a=b&c=d class=x>a</a>\n", true, false), ["1 https://a.com/?a=b&c=d"]);
         let page = "<script src=\"https://c.com/s.js\">\n  '<a href=\"https://no.com\">'\n</script>\n<style>a{}</style>\n<a href=\"https://d.com\">é</a>\n";
         assert_eq!(found("a.html", page, true, false), ["1 https://c.com/s.js", "5 https://d.com"]);
         // Relative ones are checked like those in Markdown.

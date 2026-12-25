@@ -127,6 +127,17 @@ fn a_status_is_accepted_or_reported() {
 }
 
 #[test]
+fn a_status_line_with_a_tab_is_read() {
+    // curl prints the status line as it came.
+    let site = Site::new(|request, _| {
+        let status = if request == "GET /ok" { "200 OK" } else { "404 Not Found" };
+        answer(status, "", "").map(|a| a.replacen("HTTP/1.1 ", "HTTP/1.1\t", 1))
+    });
+    let (code, out, err) = check("external-tab", &site, "", &["/ok", "/gone"]);
+    assert_eq!((code, out.as_str()), (Some(1), "a.md:2: [web] /gone: 404 Not Found\n"), "{err}");
+}
+
+#[test]
 fn redirects_are_followed_up_to_a_limit() {
     let site = Site::new(|request, _| match request {
         "GET /1" => answer("301 Moved Permanently", "Location: /2\r\n", ""),
