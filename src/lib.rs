@@ -12,5 +12,5 @@ mod rules;
 mod tokens;
 mod tree;
 
-pub use rules::{Base, Checked, Problem, Read, Rules, Scope};
+pub use rules::{Base, Change, Changes, Checked, Count, Problem, Read, Rules, Scope};
 pub use tree::{Entry, Found, Tree};
