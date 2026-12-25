@@ -72,9 +72,9 @@ Not settled: 2 reports in ruff's `docs/` depend on the anchor GitHub makes for a
 ### What was missed
 
 A second, cruder search (a regular expression over the same Markdown files) found no link to a missing file that
-`repo-rules` had not reported, but for one in code, which is no link. It did not look at anchors. Links written in HTML
-are not checked: bat has 50 relative ones, gitoxide 3 and ruff 209. Reading them is part of
-[#57](https://github.com/tinkworks/repo-rules/issues/57).
+`repo-rules` had not reported, but for one line of prose that only looks like a link definition. It did not look at
+anchors. Links written in HTML are not checked: bat has 50 relative ones, gitoxide 3 and ruff 209. Reading them is part
+of [#57](https://github.com/tinkworks/repo-rules/issues/57).
 
 ## With external links
 
