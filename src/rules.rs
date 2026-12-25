@@ -84,7 +84,8 @@ struct Link {
     id: String,
     why: String,
     files: Vec<String>,
-    /// Take mdBook's `## Title {#id}` as the heading's anchor `#id`. GitHub doesn't render it, so it is off by default.
+    /// Take mdBook's `## Title {#id}`, or `MkDocs`' `## Title {: #id }`, as the heading's anchor `#id`. GitHub renders
+    /// neither, so it is off by default.
     #[serde(default)]
     heading_ids: bool,
     /// Also check links in HTML, in Markdown or in an HTML file.
