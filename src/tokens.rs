@@ -86,6 +86,11 @@ impl<'a> Tokens<'a> {
         self.comments[from..].iter().take_while(move |&&(at, _)| at == line).map(|&(_, text)| text)
     }
 
+    /// Every line of every comment, in order.
+    pub(crate) fn comments(&self) -> impl Iterator<Item = &'a str> {
+        self.comments.iter().map(|&(_, text)| text)
+    }
+
     fn comment(&mut self, text: &'a str, line: usize) {
         self.comments.extend((line..).zip(text.split('\n').map(|part| part.strip_suffix('\r').unwrap_or(part))));
     }
