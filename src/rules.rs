@@ -590,6 +590,9 @@ fn real_files(
     Ok(files)
 }
 
+/// Said when `code` would pass forever, as a misspelled language does.
+const NO_BLOCK: &str = "no file has a fenced code block in a language `code` names";
+
 /// Finds what a `forbid` forbids in a file's text.
 struct Finder {
     pattern: Regex,
@@ -794,19 +797,32 @@ impl Forbid {
         let files = Globs::new(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
         let finder = self.finder()?;
-        let mut looked = false;
+        let (mut looked, mut read_any, mut blocks) = (false, false, false);
         let mut counts = Vec::new();
         for path in paths.iter().filter(|p| files.is_match(p)) {
             looked = true;
             if allow.is_match(path) || tree.is_symlink(path)? {
                 continue;
             }
-            let n = finder.sites(path, &read(path)?)?.lines.len();
+            let sites = finder.sites(path, &read(path)?)?;
+            read_any = true;
+            blocks |= sites.looked;
+            let n = sites.lines.len();
             if n > 0 {
                 counts.push((path.as_str(), n));
             }
         }
         ensure!(looked, "`files` matches no file");
+        if read_any && !blocks {
+            // The language is spelled right if an excepted file has such a block.
+            for path in paths.iter().filter(|p| files.is_match(p) && allow.is_match(p)) {
+                blocks = finder.sites(path, &read(path)?)?.looked;
+                if blocks {
+                    break;
+                }
+            }
+            ensure!(blocks, NO_BLOCK);
+        }
         counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         Ok(counts)
     }
@@ -846,7 +862,7 @@ impl Forbid {
         }
         // A rule that looks at nothing would pass forever.
         ensure!(looked, "`files` matches no file");
-        ensure!(blocks, "no file has a fenced code block in a language `code` names");
+        ensure!(blocks, NO_BLOCK);
         self.note_excused(excused, "", out);
         // With `unless`, lines that match are expected, so none at all is worth saying.
         if self.unless.is_some() && !found {
@@ -1793,6 +1809,27 @@ mod tests {
         assert!(Rules::parse(&format!("{DOC_SHELL}tokens = 'rust'\n")).is_err());
         let rule = boundary("'rust::x'");
         assert!(Rules::parse(&format!("{rule}code = ['sh']\n")).is_err());
+    }
+
+    #[test]
+    fn counting_in_no_code_block_is_an_error() {
+        let counts = |rules: &str, files: &[(&str, &str)]| {
+            let paths: Vec<String> = files.iter().map(|(p, _)| (*p).to_owned()).collect();
+            let tree = Tree::new(paths.iter().map(|p| (p.clone(), Entry::File)));
+            let mut read = |path: &str| Ok(files.iter().find(|(p, _)| *p == path).expect("listed").1.to_owned());
+            let rules = Rules::parse(rules)?;
+            let counts = rules.counts(&paths, &tree, &mut read)?;
+            anyhow::Ok(counts[0].1.iter().map(|(_, n)| n).sum::<usize>())
+        };
+        let grow = format!("{DOC_SHELL}may = 'not-grow'\n");
+        let doc = ("docs/a.md", DOC);
+        assert_eq!(counts(&grow, &[doc]).unwrap(), 1);
+        let typo = counts(&grow.replace("'bash', 'sh'", "'bsah'"), &[doc]).unwrap_err();
+        assert!(format!("{typo:#}").contains(NO_BLOCK), "{typo:#}");
+        let allow = format!("{grow}allow = [{{ files = 'docs/a.md', why = 'old' }}]\n");
+        assert_eq!(counts(&allow, &[doc, ("docs/b.md", "x")]).unwrap(), 0, "the excepted file has the block");
+        assert!(counts(&allow, &[("docs/a.md", "x"), ("docs/b.md", "x")]).is_err());
+        assert_eq!(counts(&allow, &[doc]).unwrap(), 0, "nothing to count in");
     }
 
     #[test]
