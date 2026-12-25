@@ -461,6 +461,23 @@ fn this_repository_keeps_its_own_rules() {
     assert_eq!(repo_rules(Path::new(env!("CARGO_MANIFEST_DIR")), &["check"]), (Some(0), String::new()));
 }
 
+/// The rules `docs/outside.md` was measured with must stay ones that can be run, and each must be on the page.
+#[test]
+fn the_rules_tried_outside_tinkworks_still_parse_and_are_on_the_page() {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    let page = std::fs::read_to_string(docs.join("outside.md")).expect("read the page");
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(docs.join("outside")).expect("list the rules files") {
+        let name = entry.expect("an entry").file_name().into_string().expect("UTF-8");
+        let (code, listed) = repo_rules(&docs.join("outside"), &["--rules", &name, "list"]);
+        assert_eq!(code, Some(0), "{name}");
+        assert!(listed.contains("links: "), "{name}: {listed}");
+        assert!(page.contains(&format!("](outside/{name})")), "{name} is not on the page");
+        names.push(name);
+    }
+    assert_eq!(names.len(), 5, "{names:?}");
+}
+
 #[test]
 fn license_is_one_choice_everywhere() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

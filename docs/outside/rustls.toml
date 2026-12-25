@@ -1,0 +1,30 @@
+# rustls/rustls: a workspace with a second Cargo.lock, in fuzz/.
+
+[[forbid]]
+id = "pinned-actions"
+why = "pin actions to a full commit SHA"
+files = [".github/**/*.{yml,yaml}"]
+pattern = '\buses: '
+unless = '^[\s-]*uses: +["\x27]?(?:[^@\s]+@[0-9a-f]{40}\b|\./)'
+
+[[link]]
+id = "links"
+why = "a relative link goes nowhere"
+files = ["**/*.md"]
+
+[[agree]]
+id = "msrv"
+why = "CI builds with the Rust version the crates promise"
+at = [
+    { file = "rustls/Cargo.toml", pattern = '^rust-version = "(.+)"' },
+    { file = "rustls-aws-lc-rs/Cargo.toml", pattern = '^rust-version = "(.+)"' },
+    { file = "rustls-post-quantum/Cargo.toml", pattern = '^rust-version = "(.+)"' },
+    { file = ".github/workflows/build.yml", pattern = 'toolchain: "([0-9.]+)"' },
+]
+
+[[forbid]]
+id = "unsafe"
+why = "the library has no unsafe code"
+files = ["rustls/src/**/*.rs"]
+pattern = '\bunsafe (?:\{|fn|impl)'
+tokens = "rust"
