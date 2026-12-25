@@ -1,5 +1,6 @@
 //! The rules file, and checking it against the files' text.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -11,7 +12,7 @@ use serde::Deserialize;
 use crate::blocks::{self, Blocks};
 use crate::links;
 use crate::sites::{self, External};
-use crate::tokens::Tokens;
+use crate::tokens::{self, Tokens};
 use crate::tree::{Found, Tree};
 
 /// A parsed rules file.
@@ -48,6 +49,9 @@ struct Forbid {
     tokens: Option<Lexer>,
     /// Match only the lines inside a Markdown file's fenced code blocks in these languages; `*` is any block.
     code: Option<Vec<String>>,
+    /// Parts of a Rust file that don't count.
+    #[serde(default)]
+    skip: Vec<Skip>,
     #[serde(default)]
     allow: Vec<Allow>,
     /// Each `allow` entry is one crate that may use what the pattern forbids, and sets these lints.
@@ -97,6 +101,15 @@ struct Link {
 #[serde(rename_all = "lowercase")]
 enum Lexer {
     Rust,
+}
+
+/// A part of a Rust file that a `forbid` leaves out.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Skip {
+    Comments,
+    /// The items under `#[cfg(test)]`, written just so.
+    Tests,
 }
 
 #[derive(Deserialize, Clone)]
@@ -397,6 +410,9 @@ impl Rules {
         if let Some(r) = rules.forbid.iter().find(|r| r.tokens.is_some() && r.unless.is_some()) {
             bail!("{}: `unless` excuses a line, and with `tokens` there are no lines (`excuse` reads the comments)", r.id);
         }
+        if let Some(r) = rules.forbid.iter().find(|r| r.tokens.is_some() && r.skip.contains(&Skip::Comments)) {
+            bail!("{}: `tokens` has no comments, so `skip` can't leave them out", r.id);
+        }
         for r in &rules.forbid {
             ensure!(r.may.is_none() || r.boundary.is_none(), "{}: `boundary` says who may use it, so it can't have `may`", r.id);
             ensure!(r.excuse.is_none() || r.boundary.is_none(), "{}: `boundary` says who may use it, so it can't have `excuse`", r.id);
@@ -600,6 +616,7 @@ struct Finder {
     excuse: Option<Regex>,
     tokens: Option<Lexer>,
     code: Option<Vec<String>>,
+    skip: Vec<Skip>,
 }
 
 /// What a [`Finder`] found in one file.
@@ -631,13 +648,25 @@ impl Finder {
             }
             None => None,
         };
+        // `excuse` reads the file as it is: a reason is often in what `skip` leaves out, or above a block's first line.
+        let whole = text;
+        let text = &*if self.skip.is_empty() {
+            Cow::Borrowed(text)
+        } else {
+            // Another language's text could read as a comment, and be left out without a word.
+            ensure!(
+                std::path::Path::new(path).extension().is_some_and(|ext| ext == "rs"),
+                "`skip` reads Rust, and {path} is not a `.rs` file"
+            );
+            let on = |part| self.skip.contains(&part);
+            let left = tokens::without(text, on(Skip::Comments), on(Skip::Tests));
+            Cow::Owned(left.with_context(|| format!("reading {path} as Rust tokens"))?)
+        };
         match self.tokens {
             None => {
                 let mut above = None;
-                for (n, raw) in (1..).zip(text.lines()) {
-                    let above = above.replace((n, raw));
-                    // `excuse` reads the file as it is, as a reason may be above the block's first line.
-                    let as_is = raw;
+                for ((n, raw), as_is) in (1..).zip(text.lines()).zip(whole.lines()) {
+                    let above = above.replace((n, as_is));
                     let inside;
                     let raw = match &mut code {
                         None => raw,
@@ -671,6 +700,13 @@ impl Finder {
                 sites.found = !lines.is_empty();
                 if let Some(excuse) = &self.excuse {
                     let all = lines.len();
+                    let left;
+                    let tokens = if self.skip.is_empty() {
+                        &tokens
+                    } else {
+                        left = Tokens::rust(whole).with_context(|| format!("reading {path} as Rust tokens"))?;
+                        &left
+                    };
                     // Lines count from 1, so there is one before each, if only line 0, which has no comment.
                     lines.retain(|&n| !tokens.comments_on(n - 1).chain(tokens.comments_on(n)).any(|c| excuse.is_match(c)));
                     sites.excused = all - lines.len();
@@ -695,7 +731,14 @@ impl Forbid {
         // An empty pattern, say: it would excuse every line.
         ensure!(!unless.as_ref().is_some_and(|u| u.is_match("")), "`unless` matches an empty line");
         ensure!(!excuse.as_ref().is_some_and(|e| e.is_match("")), "`excuse` matches an empty line");
-        Ok(Finder { pattern: Regex::new(&self.pattern)?, unless, excuse, tokens: self.tokens, code: self.code.clone() })
+        Ok(Finder {
+            pattern: Regex::new(&self.pattern)?,
+            unless,
+            excuse,
+            tokens: self.tokens,
+            skip: self.skip.clone(),
+            code: self.code.clone(),
+        })
     }
 
     /// What `code` must be, checked once when the rules are read.
@@ -706,6 +749,7 @@ impl Forbid {
             bail!("`{bad}` in `code` is no language: a block's is the first word after its fence");
         }
         ensure!(self.tokens.is_none(), "`code` reads Markdown and `tokens` reads Rust, so they can't be used together");
+        ensure!(self.skip.is_empty(), "`code` reads Markdown and `skip` reads Rust, so they can't be used together");
         ensure!(self.boundary.is_none(), "a boundary rule reads Cargo.toml, so it can't use `code`");
         Ok(())
     }
@@ -816,7 +860,7 @@ impl Forbid {
         if read_any && !blocks {
             // The language is spelled right if an excepted file has such a block.
             for path in paths.iter().filter(|p| files.is_match(p) && allow.is_match(p)) {
-                blocks = finder.sites(path, &read(path)?)?.looked;
+                blocks = finder.sites(path, &read(&tree.file(path)?)?)?.looked;
                 if blocks {
                     break;
                 }
@@ -887,6 +931,7 @@ impl Forbid {
             ensure!(!tool.is_empty() && !name.is_empty() && !name.contains("::"), "`{lint}` is not `tool::lint`");
         }
         ensure!(self.tokens.is_none(), "a boundary rule reads Cargo.toml, so it can't use `tokens`");
+        ensure!(self.skip.is_empty(), "a boundary rule reads Cargo.toml, so it can't use `skip`");
         for need in ["**/*.rs", "**/Cargo.toml"] {
             ensure!(self.files.iter().any(|f| f.as_str() == need), "a boundary rule must read `{need}`");
         }
@@ -1708,6 +1753,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn comments_and_test_items_can_be_left_out() {
+        const SRC: &str = "fn main() {\n    let v = parse().unwrap();\n    // .unwrap() in a comment\n}\n\n#[cfg(test)]\n\
+            mod tests {\n    #[test]\n    fn t() { super::parse().unwrap(); }\n}\n";
+        const RULE: &str = "[[forbid]]\nid = 'unwrap'\nwhy = 'use ?'\nfiles = ['src/**']\npattern = '\\.unwrap\\(\\)'\n";
+        let lines = |extra: &str, src: &str| {
+            let got = run(&format!("{RULE}{extra}\n"), &[("src/a.rs", src)], None).unwrap();
+            got.problems.iter().map(|p| p.at.strip_prefix("src/a.rs:").unwrap().parse().unwrap()).collect::<Vec<usize>>()
+        };
+        assert_eq!(lines("", SRC), [2, 3, 9]);
+        assert_eq!(lines("skip = ['comments']", SRC), [2, 9]);
+        assert_eq!(lines("skip = ['tests']", SRC), [2, 3]);
+        assert_eq!(lines("skip = ['comments', 'tests']", SRC), [2]);
+        assert_eq!(lines("skip = ['tests']\ntokens = 'rust'", SRC), [2]);
+        let middle = "#[cfg(test)]\nfn t() {\n    a.unwrap();\n}\nfn f() {\n    b.unwrap();\n}\n";
+        assert_eq!(lines("skip = ['tests']", middle), [6], "the code after it still counts");
+        let excused = "a.unwrap(); // CONST\nCONST.unwrap(); // why\n";
+        assert_eq!(lines("skip = ['comments']\nunless = 'CONST'", excused), [1], "`unless` doesn't see the comment either");
+    }
+
+    #[test]
+    fn what_skip_can_not_read_is_an_error() {
+        let rule = |extra: &str| format!("[[forbid]]\nid = 'a'\nwhy = 'b'\nfiles = ['src/*']\npattern = 'x'\n{extra}\n");
+        assert!(check(&rule("skip = ['comments']"), &[("src/a.rs", "/* x")]).is_err(), "a comment without an end");
+        assert!(check(&rule("skip = ['comments']"), &[("src/a.md", "https://x")]).is_err(), "not Rust");
+        assert!(Rules::parse(&rule("skip = ['strings']")).is_err());
+        assert!(Rules::parse(&rule("skip = ['comments']\ntokens = 'rust'")).is_err(), "there are none to leave out");
+    }
+
+    #[test]
+    fn an_excuse_is_read_in_what_skip_leaves_out() {
+        let got = |extra: &str, src: &str| {
+            let got = run(&format!("{UNWRAP}{extra}\n"), &[("src/a.rs", src)], None).unwrap();
+            (got.problems.into_iter().map(|p| p.at).collect::<Vec<_>>(), got.notes.len())
+        };
+        let above = "// unwrap-ok: a\nw.unwrap();\n\nx.unwrap(); // why\n// .unwrap()";
+        let in_item = "#[cfg(test)]\nfn t() { a.unwrap(); } // unwrap-ok: a\nw.unwrap();\n\nx.unwrap();";
+        let inside = "#[cfg(test)]\nfn t() {\n} /* unwrap-ok: a */ fn f() { w.unwrap(); }\n\nx.unwrap();";
+        let last = "#[cfg(test)]\nfn t() {\n    // unwrap-ok: a\n} fn f() { w.unwrap(); }\n\nx.unwrap();";
+        for skip in ["skip = ['comments']", "skip = ['comments', 'tests']"] {
+            assert_eq!(got(skip, above), (vec!["src/a.rs:4".to_owned()], 1), "{skip}");
+            assert_eq!(got(skip, "w.unwrap(); // unwrap-ok: a"), (vec![], 1), "{skip}");
+        }
+        for skip in ["skip = ['tests']", "skip = ['comments', 'tests']", "skip = ['tests']\ntokens = 'rust'"] {
+            assert_eq!(got(skip, in_item), (vec!["src/a.rs:5".to_owned()], 1), "{skip}");
+            assert_eq!(got(skip, inside), (vec!["src/a.rs:5".to_owned()], 1), "{skip}");
+            assert_eq!(got(skip, last), (vec!["src/a.rs:6".to_owned()], 1), "{skip}: the comment is in the item");
+        }
+    }
+
     /// The case the issue gives, with a comment that says why.
     const UNWRAP: &str =
         "[[forbid]]\nid = 'unwrap'\nwhy = 'use ?'\nfiles = ['src/**/*.rs']\npattern = '\\.unwrap\\(\\)'\nexcuse = 'unwrap-ok:'\n";
@@ -1807,6 +1902,7 @@ mod tests {
             assert!(Rules::parse(&DOC_SHELL.replace("'bash', 'sh'", bad)).is_err(), "{bad}");
         }
         assert!(Rules::parse(&format!("{DOC_SHELL}tokens = 'rust'\n")).is_err());
+        assert!(Rules::parse(&format!("{DOC_SHELL}skip = ['tests']\n")).is_err());
         let rule = boundary("'rust::x'");
         assert!(Rules::parse(&format!("{rule}code = ['sh']\n")).is_err());
     }
@@ -2077,6 +2173,7 @@ pattern = '\bunsafe\s*\{|\bunsafe_code\b'
             good.replace(", \"**/Cargo.toml\"", ""),
             good.replace(r"\bunsafe_code\b", "nothing"),
             good.replace("boundary =", "tokens = \"rust\"\nboundary ="),
+            good.replace("boundary =", "skip = [\"tests\"]\nboundary ="),
             good.replace("rust::unsafe_op_in_unsafe_fn", "no-colon"),
             good.replace("\"**/*.rs\", ", "\"**/*.rs\", \"!vendor/**\", "),
             boundary(""),

@@ -398,6 +398,18 @@ fn list_counts_the_sites_of_each_file() {
     assert_eq!(repo_rules(&root, &["list", "--counts"]), (Some(2), String::new()), "nothing to count is no answer");
 }
 
+/// Whether a `code` language is spelled right may be seen only in an excepted file, and that may be a symlink.
+#[cfg(unix)]
+#[test]
+fn a_count_follows_an_excepted_symlink_to_look_for_a_code_block() {
+    let rules = "[[forbid]]\nid = 'chain'\nwhy = 'one call'\nfiles = ['docs/**/*.md']\npattern = '&&'\ncode = ['sh']\nmay = 'not-grow'\n\
+        allow = [{ files = 'docs/old/**', why = 'old' }]\n";
+    let files = [("docs/a.md", "x\n"), ("guide.md", "```sh\na && b\n```\n")];
+    let root = linked("count-code-symlink", rules, &files, &[("docs/old/g.md", "../../guide.md")]);
+    let (code, out, err) = repo_rules_err(&root, &["list", "--counts"]);
+    assert_eq!((code, out.as_str()), (Some(0), "chain: one call\n  0 in 0 file(s)\n"), "{err}");
+}
+
 /// Git prints one answer a line, so a line break in a folder's name must not shift them.
 #[cfg(unix)]
 #[test]
