@@ -49,6 +49,30 @@ fn new_files_count_and_ignored_ones_do_not() {
 }
 
 #[test]
+fn a_file_can_be_forbidden_by_its_first_line_or_its_name() {
+    let rules = "[[forbid]]\nid = 'script-home'\nwhy = 'in scripts/'\nfiles = ['tools/**']\npattern = '^#!.*\\b(bash|dash|zsh|sh)\\b'\nline = 1\n\
+        [[forbid]]\nid = 'no-sh-outside'\nwhy = 'in scripts/'\nfiles = ['tools/**/*.sh']\n";
+    let files = [
+        ("repo-rules.toml", rules),
+        ("tools/run", "#!/bin/bash\nset -e\necho\n"),
+        ("tools/data.txt", "cat <<X\n#!/bin/sh in a heredoc\nX\n"),
+        ("tools/a/b.sh", "one\ntwo\n"),
+    ];
+    let root = repo("first-line", &files);
+    let found = "tools/run:1: [script-home] in scripts/\ntools/a/b.sh: [no-sh-outside] in scripts/\n";
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), found.into()));
+    // The folder is asked of git when no rule listed a file in it.
+    std::fs::remove_dir_all(root.join("tools/a")).expect("remove");
+    let quiet = "repo-rules: 1 rule(s), 0 problem(s)\n";
+    let check = || repo_rules_err(&root, &["check", "--rule", "no-sh-outside"]);
+    assert_eq!(check(), (Some(0), String::new(), quiet.into()));
+    std::fs::remove_dir_all(root.join("tools")).expect("remove");
+    let (code, out, err) = check();
+    assert_eq!((code, out.as_str()), (Some(0), ""));
+    assert!(err.contains("note: [no-sh-outside] `tools/**/*.sh` can match nothing: there is no folder `tools`"), "{err}");
+}
+
+#[test]
 fn naming_a_folder_finds_what_looking_everywhere_finds() {
     // Git is asked only about the folders a rule names. That must not bring back an ignored file or miss a new one.
     let rules = |glob: &str| RULES.replace("**/*.rs", glob);
