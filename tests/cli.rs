@@ -665,6 +665,21 @@ fn this_repository_keeps_its_own_rules() {
     assert_eq!(repo_rules(Path::new(env!("CARGO_MANIFEST_DIR")), &["check"]), (Some(0), String::new()));
 }
 
+#[test]
+fn an_unpinned_action_is_reported_unless_it_is_commented_out() {
+    let rules = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("repo-rules.toml")).expect("read");
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let workflow = format!(
+        "steps:\n  - uses: a/dash@v1\n  - name: x\n    uses: a/key@v1\nuses: a/start@v1\n\
+         #   uses: a/comment@v1\n  # - uses: a/comment@v1\n  - run: x # uses: a/comment@v1\n\
+         \x20 - uses: a/pinned@{sha} # v1\n  - uses: ./local\n"
+    );
+    let root = repo("pinned-actions", &[("repo-rules.toml", &*rules), (".github/workflows/a.yml", &*workflow)]);
+    let found: String =
+        [2, 4, 5].map(|line| format!(".github/workflows/a.yml:{line}: [pinned-actions] pin actions to a full commit SHA\n")).concat();
+    assert_eq!(repo_rules(&root, &["check", "--rule", "pinned-actions"]), (Some(1), found));
+}
+
 /// The rules `docs/outside.md` was measured with must stay ones that can be run, and each must be on the page.
 #[test]
 fn the_rules_tried_outside_tinkworks_still_parse_and_are_on_the_page() {
