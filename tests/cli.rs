@@ -233,6 +233,146 @@ fn git_is_started_once_for_each_question() {
     assert_eq!(asked, want);
 }
 
+const UNWRAP: &str =
+    "[[forbid]]\nid = 'unwrap'\nwhy = 'use expect or ?'\nfiles = ['src/**/*.rs']\npattern = '\\.unwrap\\(\\)'\nmay = 'not-grow'\n";
+
+/// A repository with two old `.unwrap()` lines in `src/a.rs`, committed.
+fn unwrap_repo(name: &str) -> PathBuf {
+    let root = repo(name, &[("repo-rules.toml", UNWRAP), ("src/a.rs", "a.unwrap()\nb.unwrap()\n"), ("src/c.rs", "")]);
+    commit(&root);
+    root
+}
+
+fn write(root: &Path, path: &str, text: &str) {
+    std::fs::write(root.join(path), text).expect("write");
+}
+
+#[test]
+fn a_change_may_not_add_a_site_and_old_ones_stay() {
+    let root = unwrap_repo("grow");
+    let check = || repo_rules_err(&root, &["check", "--base", "HEAD"]);
+    let (code, out, err) = check();
+    assert_eq!((code, out.as_str()), (Some(0), ""));
+    assert!(err.contains("note: [unwrap] no file it counts in changed since HEAD, nothing was compared"), "{err}");
+    assert_eq!(repo_rules(&root, &["check"]).0, Some(2), "it needs a base");
+
+    // An added file, before `git add` and after.
+    let one_more = "src/b.rs:1: [unwrap] use expect or ?\n\
+        since HEAD: [unwrap] 0 before, 1 now in the files that changed; a change may not add one\n";
+    write(&root, "src/b.rs", "c.unwrap()\n");
+    assert_eq!(check().1, one_more);
+    assert!(Command::new("git").args(["add", "-A"]).current_dir(&root).status().expect("git").success());
+    let (code, out, _) = check();
+    assert_eq!((code, out.as_str()), (Some(1), one_more));
+
+    // The site moved there from another file.
+    write(&root, "src/a.rs", "a.unwrap()\n");
+    let (code, out, err) = check();
+    assert_eq!((code, out.as_str()), (Some(0), ""), "{err}");
+    assert!(!err.contains("note"), "{err}");
+}
+
+#[test]
+fn a_renamed_or_deleted_file_counts_under_its_old_path() {
+    let root = unwrap_repo("grow-rename");
+    std::fs::rename(root.join("src/a.rs"), root.join("src/b.rs")).expect("rename");
+    assert_eq!(repo_rules(&root, &["check", "--base", "HEAD"]), (Some(0), String::new()), "renamed, not added");
+    write(&root, "src/b.rs", "a.unwrap()\nb.unwrap()\nc.unwrap()\n");
+    let (code, out) = repo_rules(&root, &["check", "--base", "HEAD"]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("2 before, 3 now"), "{out}");
+    std::fs::remove_file(root.join("src/b.rs")).expect("remove");
+    assert_eq!(repo_rules(&root, &["check", "--base", "HEAD"]), (Some(0), String::new()), "deleted");
+}
+
+#[test]
+fn a_file_git_stops_tracking_still_counts_at_the_base() {
+    let root = unwrap_repo("grow-untracked");
+    assert!(Command::new("git").args(["rm", "-q", "--cached", "src/a.rs"]).current_dir(&root).status().expect("git").success());
+    assert_eq!(repo_rules(&root, &["check", "--base", "HEAD"]), (Some(0), String::new()));
+}
+
+#[test]
+fn growth_is_counted_relative_to_a_root_below_the_repository() {
+    let files = [("sub/repo-rules.toml", UNWRAP), ("sub/src/a.rs", "a.unwrap()\n"), ("src/a.rs", "")];
+    let root = repo("grow-sub", &files);
+    commit(&root);
+    write(&root, "src/a.rs", "x.unwrap()\ny.unwrap()\n");
+    write(&root, "sub/src/a.rs", "\na.unwrap()\n");
+    let sub = root.join("sub");
+    assert_eq!(repo_rules(&sub, &["check", "--base", "HEAD"]), (Some(0), String::new()));
+    write(&root, "sub/src/a.rs", "a.unwrap()\nb.unwrap()\n");
+    let (code, out) = repo_rules(&sub, &["check", "--base", "HEAD"]);
+    assert_eq!(code, Some(1));
+    assert!(out.starts_with("src/a.rs:1: ") && out.contains("1 before, 2 now"), "{out}");
+}
+
+#[test]
+fn growth_through_a_git_filter_is_an_error() {
+    let files = [("repo-rules.toml", UNWRAP), (".gitattributes", "*.rs filter=lfs\n"), ("src/a.rs", "a.unwrap()\n")];
+    let root = repo("grow-filter", &files);
+    commit(&root);
+    write(&root, "src/a.rs", "");
+    let (code, _, err) = repo_rules_err(&root, &["check", "--base", "HEAD"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("git filter"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_adds_no_site_and_a_file_in_its_place_does() {
+    let root = unwrap_repo("grow-symlink");
+    let link = root.join("src/l.rs");
+    std::os::unix::fs::symlink("a.rs", &link).expect("symlink");
+    let (code, out, err) = repo_rules_err(&root, &["check", "--base", "HEAD"]);
+    assert_eq!((code, out.as_str()), (Some(0), ""));
+    assert!(err.contains("note: [unwrap] src/l.rs is a symlink"), "{err}");
+    commit(&root);
+    std::fs::remove_file(&link).expect("remove");
+    write(&root, "src/l.rs", "a.unwrap()\n");
+    let (code, out) = repo_rules(&root, &["check", "--base", "HEAD"]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("0 before, 1 now"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn git_is_started_as_often_for_many_changed_files_as_for_one() {
+    let root = unwrap_repo("grow-launches");
+    // More than a pipe holds, both ways.
+    let text = "a.unwrap()\n".repeat(200);
+    for n in 0..300 {
+        write(&root, &format!("src/a_file_with_a_longer_name_{n}.rs"), &format!("{n}\n{text}"));
+    }
+    commit(&root);
+    for n in 0..300 {
+        write(&root, &format!("src/a_file_with_a_longer_name_{n}.rs"), &text);
+    }
+    let (code, asked) = git_launches("grow-launches", &root);
+    assert_eq!(code, Some(0));
+    let want = [
+        "cat-file --batch",
+        "check-attr -z",
+        "diff-index --raw",
+        "ls-files -z",
+        "ls-files -z",
+        "rev-parse --show-prefix",
+        "rev-parse --verify",
+    ];
+    assert_eq!(asked, want);
+}
+
+#[test]
+fn list_counts_the_sites_of_each_file() {
+    let root = unwrap_repo("grow-counts");
+    write(&root, "src/b.rs", "x\nc.unwrap()\n");
+    let want = "unwrap: use expect or ?\n  2 src/a.rs\n  1 src/b.rs\n  3 in 2 file(s)\n";
+    assert_eq!(repo_rules(&root, &["list", "--counts"]), (Some(0), want.into()));
+    assert_eq!(repo_rules(&root, &["list"]), (Some(0), "unwrap: use expect or ?\n".into()));
+    write(&root, "repo-rules.toml", RULES);
+    assert_eq!(repo_rules(&root, &["list", "--counts"]), (Some(2), String::new()), "nothing to count is no answer");
+}
+
 /// Git prints one answer a line, so a line break in a folder's name must not shift them.
 #[cfg(unix)]
 #[test]
