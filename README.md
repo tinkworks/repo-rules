@@ -1,8 +1,9 @@
 # repo-rules
 
-Checks a repository's written rules without compiling anything: text that must not appear or not spread, values that must
-match across files, numbers that may only move one way, relative links that must resolve, files every folder of a
-kind must have, lines every file of a kind must hold, files a document must name, and the crates allowed to use `unsafe`.
+Checks a repository's written rules without compiling anything: text that must not appear or not spread, files that must
+not be there, values that must match across files, numbers that may only move one way, relative links that must resolve,
+files every folder of a kind must have, lines every file of a kind must hold, files a document must name, and the crates
+allowed to use `unsafe`.
 
 ```console
 $ repo-rules check
@@ -63,6 +64,18 @@ files = ["**/*.rs", "**/Cargo.toml"]
 pattern = '\bunsafe\s*\{|\bunsafe_code\b'
 allow = [{ files = "crates/edge/**", why = "mmap and a signal mask" }]
 boundary = { lints = ["rust::unsafe_op_in_unsafe_fn", "clippy::undocumented_unsafe_blocks"] }
+
+[[forbid]]
+id = "script-home"
+why = "shell scripts live in scripts/"
+files = ["tools/**"]
+pattern = '^#!.*\b(ba|z|da)?sh\b'
+line = 1                                    # match only the first line
+
+[[forbid]]
+id = "no-sh-outside"
+why = "shell scripts live in scripts/"
+files = ["tools/**/*.sh"]                   # no `pattern`: no such file may be there
 
 [[forbid]]
 id = "unwrap"
@@ -165,6 +178,14 @@ Use `allow` for an exception with a reason, which must go once nothing needs it.
 
 A UTF-8 byte-order mark at the start of a file is no part of its first line, so `^` matches after it. To forbid the mark
 itself, use a `forbid` with `^\x{FEFF}` and without `tokens`.
+
+With `line = 1`, a `forbid` matches only the first line of each file, such as a shebang; no other line can be asked for.
+It can't be used with `tokens` or `boundary`.
+
+Without `pattern`, a `forbid` says that no file `files` matches may be there: each one is a problem, once, at its path. No
+file is read, so a symlink counts as itself, and no other key but `allow` can be used. That nothing matches is what such a
+rule asks for, so it holds where another rule would be exit 2. A glob that starts in a folder that isn't there is a note,
+as it may be a typo; `old/**` and a file's own name are about the folder above.
 
 With `tokens = "rust"`, a `forbid` matches the file's Rust tokens instead, written out as one line: comments are
 gone, two words keep one space between them and there is no other whitespace, and the paths in strings have `.` and
@@ -338,7 +359,8 @@ An `allow` entry lets through exactly one move, `from` to `to`, and is a problem
 more. Numbers may be written as integers or floats.
 
 A rule can't go quietly out of date. An `allow` entry nothing needs any more is a problem, and a rule whose files or
-values are gone is an error. If nothing matches the `pattern` of a rule with `unless`, the rule holds and a note says so.
+values are gone is an error, but for a `forbid` without `pattern`, which wants them gone.
+If nothing matches the `pattern` of a rule with `unless`, the rule holds and a note says so.
 
 ## Links to other sites
 

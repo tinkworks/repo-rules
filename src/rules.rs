@@ -32,14 +32,17 @@ pub struct Rules {
     mention: Vec<Mention>,
 }
 
-/// Text that must not appear, outside the listed exceptions.
+/// Text that must not appear, or without a `pattern`, files that must not be there, outside the listed exceptions.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Forbid {
     id: String,
     why: String,
     files: Vec<String>,
-    pattern: String,
+    /// Without it, each of `files` is a problem, whatever is in it.
+    pattern: Option<String>,
+    /// Match only this line of each file. Only 1 can be asked for: a shebang, say.
+    line: Option<usize>,
     /// A line that also matches this is fine.
     unless: Option<String>,
     /// A line is also fine when it or the line above matches this: a reason in a comment. With `tokens`, only comments count.
@@ -432,6 +435,7 @@ impl Rules {
             bail!("{}: `tokens` has no comments, so `skip` can't leave them out", r.id);
         }
         for r in &rules.forbid {
+            r.config().with_context(|| format!("rule `{}`", r.id))?;
             ensure!(r.may.is_none() || r.boundary.is_none(), "{}: `boundary` says who may use it, so it can't have `may`", r.id);
             ensure!(r.excuse.is_none() || r.boundary.is_none(), "{}: `boundary` says who may use it, so it can't have `excuse`", r.id);
             r.boundary_config().with_context(|| format!("rule `{}`", r.id))?;
@@ -562,7 +566,9 @@ impl Rules {
             }
         }
         for r in self.forbid.iter().filter(|r| on(&r.id)) {
-            if r.may.is_none() {
+            if r.pattern.is_none() {
+                r.check_files(paths, tree, &mut out).with_context(|| format!("rule `{}`", r.id))?;
+            } else if r.may.is_none() {
                 r.check(paths, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
             }
         }
@@ -631,6 +637,8 @@ fn real_files(
 /// Finds what a `forbid` forbids in a file's text.
 struct Finder {
     pattern: Regex,
+    /// The last line it looks at, if not the file's last.
+    line: Option<usize>,
     unless: Option<Regex>,
     excuse: Option<Regex>,
     tokens: Option<Lexer>,
@@ -668,7 +676,7 @@ impl Finder {
         match self.tokens {
             None => {
                 let mut above = None;
-                for ((n, raw), as_is) in (1..).zip(text.lines()).zip(whole.lines()) {
+                for ((n, raw), as_is) in (1..).zip(text.lines()).zip(whole.lines()).take(self.line.unwrap_or(usize::MAX)) {
                     let above = above.replace((n, as_is));
                     if !on_line(&self.pattern, n, raw) {
                         continue;
@@ -717,13 +725,42 @@ fn on_line(p: &Regex, n: usize, raw: &str) -> bool {
 }
 
 impl Forbid {
+    /// What `line` and a missing `pattern` can't be used with, checked once when the rules are read.
+    fn config(&self) -> anyhow::Result<()> {
+        if let Some(line) = self.line {
+            ensure!(line == 1, "`line` can only be 1, the first line");
+            ensure!(self.tokens.is_none(), "with `tokens` there are no lines, so it can't have `line`");
+            ensure!(self.boundary.is_none(), "a boundary rule reads whole files, so it can't have `line`");
+        }
+        if self.pattern.is_none() {
+            let keys = [
+                ("line", self.line.is_some()),
+                ("unless", self.unless.is_some()),
+                ("excuse", self.excuse.is_some()),
+                ("tokens", self.tokens.is_some()),
+                ("skip", !self.skip.is_empty()),
+                ("boundary", self.boundary.is_some()),
+                ("may", self.may.is_some()),
+            ];
+            if let Some((key, _)) = keys.iter().find(|(_, set)| *set) {
+                bail!("without `pattern`, each file is a problem and none is read, so it can't have `{key}`");
+            }
+        }
+        Ok(())
+    }
+
+    /// The pattern of a rule that reads files.
+    fn pattern(&self) -> anyhow::Result<Regex> {
+        Ok(Regex::new(self.pattern.as_deref().context("needs a `pattern`")?)?)
+    }
+
     fn finder(&self) -> anyhow::Result<Finder> {
         let unless = self.unless.as_deref().map(Regex::new).transpose()?;
         let excuse = self.excuse.as_deref().map(Regex::new).transpose()?;
         // An empty pattern, say: it would excuse every line.
         ensure!(!unless.as_ref().is_some_and(|u| u.is_match("")), "`unless` matches an empty line");
         ensure!(!excuse.as_ref().is_some_and(|e| e.is_match("")), "`excuse` matches an empty line");
-        Ok(Finder { pattern: Regex::new(&self.pattern)?, unless, excuse, tokens: self.tokens, skip: self.skip.clone() })
+        Ok(Finder { pattern: self.pattern()?, line: self.line, unless, excuse, tokens: self.tokens, skip: self.skip.clone() })
     }
 
     /// Says how many sites `excuse` let through, so that they stay visible.
@@ -835,6 +872,30 @@ impl Forbid {
         }
     }
 
+    /// Without a `pattern`: no file matches, outside the exceptions. No file is read. That none matches is what the rule
+    /// asks for, so it is no error; a glob that starts in a folder that isn't there is a note, as it may be a typo.
+    fn check_files(&self, paths: &[String], tree: &Tree<'_>, out: &mut Checked) -> anyhow::Result<()> {
+        let files = Globs::new(&self.files)?;
+        let allow = globs(self.allow.iter().map(|a| &a.files))?;
+        let mut used = vec![false; self.allow.len()];
+        for path in paths.iter().filter(|p| files.is_match(p)) {
+            if !excused(&allow, path, &mut used) {
+                out.problems.push(Problem { at: path.clone(), id: self.id.clone(), message: self.why.clone() });
+            }
+        }
+        for glob in included(&self.files) {
+            let folder = folder(glob);
+            // One file, or a whole folder: that it is gone is the point, so ask about the folder above.
+            let whole = glob.strip_prefix(folder.as_str()).is_some_and(|rest| matches!(rest, "" | "/**"));
+            let folder = if whole { split(&folder).0 } else { &folder };
+            if matches!(tree.resolve(folder)?, Found::Missing(_)) {
+                out.notes.push(format!("[{}] `{glob}` can match nothing: there is no folder `{folder}`", self.id));
+            }
+        }
+        out.problems.extend(self.allow.iter().zip(used).filter(|(_, used)| !used).map(|(a, _)| self.unneeded(a)));
+        Ok(())
+    }
+
     fn check(&self, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
         let files = Globs::new(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
@@ -863,7 +924,7 @@ impl Forbid {
         self.note_excused(excused, "", out);
         // With `unless`, lines that match are expected, so none at all is worth saying.
         if self.unless.is_some() && !found {
-            out.notes.push(format!("[{}] `{}` matches nothing, so `unless` was not needed", self.id, self.pattern));
+            out.notes.push(format!("[{}] `{}` matches nothing, so `unless` was not needed", self.id, finder.pattern));
         }
         match &self.boundary {
             // With a boundary, each entry is a crate and gets its own, more precise, stale report.
@@ -891,14 +952,14 @@ impl Forbid {
         if let Some(out) = self.files.iter().find(|f| f.starts_with('!')) {
             bail!("a boundary rule reads every crate, so `files` can't leave out `{out}`");
         }
-        let pattern = Regex::new(&self.pattern)?;
+        let pattern = self.pattern()?;
         ensure!(pattern.is_match("unsafe_code = \"allow\""), "`pattern` must match `unsafe_code`, or a crate could opt in unseen");
         Ok(())
     }
 
     /// Each allowed crate exists, uses what the rule forbids, and sets the boundary lints.
     fn check_boundary(&self, boundary: &Boundary, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
-        let pattern = Regex::new(&self.pattern)?;
+        let pattern = self.pattern()?;
         for a in &self.allow {
             let at = format!("allow `{}`", a.files);
             let dir = a.files.strip_suffix("/**").filter(|d| !d.is_empty() && !d.contains(['*', '?', '[', ']', '{', '}', '\\']));
@@ -1767,6 +1828,86 @@ mod tests {
         let mention = "[[mention]]\nid = 'map'\nwhy = 'map it'\nfiles = ['src/*.rs']\nin = 'MAP.md'\nas = '^- `([^`]+)`'\n";
         let files = [("MAP.md", "\u{feff}- `src/a.rs`\n- `src/b.rs`"), ("src/a.rs", ""), ("src/b.rs", "")];
         assert_eq!(check(mention, &files).unwrap(), [""; 0]);
+    }
+
+    const SHEBANG: &str =
+        "[[forbid]]\nid = 'home'\nwhy = 'in scripts/'\nfiles = ['tools/**']\npattern = '^#!.*\\b(ba|z|da)?sh\\b'\nline = 1\n";
+
+    #[test]
+    fn only_the_first_line_can_be_matched() {
+        let files = [("tools/run", "#!/bin/bash\nset -e\n#!/bin/sh\n"), ("tools/data.txt", "x\n#!/bin/sh in a heredoc\n")];
+        assert_eq!(check(SHEBANG, &files).unwrap(), ["tools/run:1: [home] in scripts/"]);
+        assert_eq!(check(&SHEBANG.replace("line = 1\n", ""), &files).unwrap().len(), 3);
+        assert_eq!(check(SHEBANG, &[("tools/run", "\u{feff}#!/bin/sh\r\n"), ("tools/empty", "")]).unwrap().len(), 1);
+        // The rest of the rule works as on any line.
+        assert_eq!(check(&format!("{SHEBANG}unless = 'bash'\n"), &files).unwrap(), [""; 0]);
+        assert_eq!(check(&format!("{SHEBANG}allow = [{{ files = 'tools/data.txt', why = 'data' }}]\n"), &files).unwrap().len(), 2);
+        let grow = format!("{SHEBANG}may = 'not-grow'\n");
+        assert_eq!(run(&grow, &files, Some(&[("tools/run", "#!/bin/sh")])).unwrap().problems, []);
+        assert_eq!(run(&grow, &files, Some(&[("tools/run", "\n#!/bin/sh")])).unwrap().problems.len(), 2);
+        assert!(check(SHEBANG, &[("x", "")]).is_err(), "no file matches");
+        for bad in [
+            SHEBANG.replace("line = 1", "line = 0"),
+            SHEBANG.replace("line = 1", "line = 2"),
+            format!("{SHEBANG}tokens = 'rust'\n"),
+            boundary("'rust::x'").replacen("[[forbid]]\n", "[[forbid]]\nline = 1\n", 1),
+        ] {
+            assert!(Rules::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    const NO_SH: &str = "[[forbid]]\nid = 'sh'\nwhy = 'in scripts/'\nfiles = ['tools/**/*.sh', '!tools/gen/**']\n";
+
+    #[test]
+    fn without_a_pattern_each_file_is_a_problem_once_and_none_is_read() {
+        let check = |rules: &str, paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
+            let tree = Tree::new(paths.iter().map(|p| (p.clone(), Entry::File)));
+            let mut read = |_: &str| -> anyhow::Result<String> { panic!("reads no file") };
+            let got = Rules::parse(rules).unwrap().check(&[], &paths, &tree, &mut read, None).unwrap();
+            (got.problems.iter().map(ToString::to_string).collect::<Vec<_>>(), got.notes)
+        };
+        let some = ["tools/a.sh", "tools/b/c.sh", "tools/gen/d.sh", "tools/run", "scripts/e.sh"];
+        let (problems, notes) = check(NO_SH, &some);
+        assert_eq!(problems, ["tools/a.sh: [sh] in scripts/", "tools/b/c.sh: [sh] in scripts/"]);
+        assert_eq!(notes, [""; 0]);
+        // An exception goes stale once its files are gone.
+        let allow = format!("{NO_SH}allow = [{{ files = 'tools/a.sh', why = 'old' }}]\n");
+        assert_eq!(check(&allow, &some).0, ["tools/b/c.sh: [sh] in scripts/"]);
+        let stale = "allow `tools/a.sh`: [sh] nothing there needs this exception any more; delete it (old)";
+        assert_eq!(check(&allow, &["tools/run", "tools/gen/d.sh"]).0, [stale]);
+    }
+
+    #[test]
+    fn no_forbidden_file_holds_and_a_folder_that_is_not_there_is_a_note() {
+        let notes = |glob: &str| {
+            let (problems, notes) = both(&NO_SH.replace("'tools/**/*.sh', '!tools/gen/**'", glob), &[("tools/run", "")]);
+            assert_eq!(problems, [""; 0], "{glob}");
+            notes
+        };
+        for fine in ["'tools/*.sh'", "'**/*.sh'", "'.env'", "'tools/.env'", "'old/**'"] {
+            assert_eq!(notes(fine), [""; 0], "{fine}");
+        }
+        assert_eq!(notes("'tols/*.sh', 'tools/*.sh'"), ["[sh] `tols/*.sh` can match nothing: there is no folder `tols`"]);
+        assert_eq!(notes("'tols/.env'"), ["[sh] `tols/.env` can match nothing: there is no folder `tols`"]);
+    }
+
+    #[test]
+    fn what_reads_a_file_needs_a_pattern() {
+        assert!(Rules::parse(NO_SH).is_ok());
+        for key in [
+            "line = 1",
+            "unless = 'x'",
+            "excuse = 'x'",
+            "tokens = 'rust'",
+            "skip = ['tests']",
+            "may = 'not-grow'",
+            "boundary = { lints = ['a::b'] }",
+        ] {
+            let Err(error) = Rules::parse(&format!("{NO_SH}{key}\n")) else { panic!("{key} is read") };
+            let error = format!("{error:#}");
+            assert!(error.contains("without `pattern`"), "{key}: {error}");
+        }
     }
 
     #[test]
