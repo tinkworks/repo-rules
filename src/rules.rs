@@ -560,9 +560,15 @@ impl Finder {
         let mut lines = Vec::new();
         match self.tokens {
             None => {
-                for (n, line) in (1..).zip(text.lines()).filter(|(_, line)| self.pattern.is_match(line)) {
+                for (n, raw) in (1..).zip(text.lines()) {
+                    let line = if n == 1 { raw.strip_prefix(BOM).unwrap_or(raw) } else { raw };
+                    // Line 1 also as it is in the file: a rule may forbid the byte-order mark itself.
+                    let matches = |p: &Regex| p.is_match(line) || (line.len() < raw.len() && p.is_match(raw));
+                    if !matches(&self.pattern) {
+                        continue;
+                    }
                     found = true;
-                    if !self.unless.as_ref().is_some_and(|u| u.is_match(line)) {
+                    if !self.unless.as_ref().is_some_and(matches) {
                         lines.push(n);
                     }
                 }
@@ -910,7 +916,7 @@ impl Place {
         let after = self.after.as_deref().map(Regex::new).transpose()?;
         let until = self.until.as_deref().map(Regex::new).transpose()?;
         let text = read(&self.file)?;
-        let mut lines = (1..).zip(text.lines());
+        let mut lines = lines_of(&text);
         if let Some(after) = &after {
             lines
                 .find(|(_, line)| after.is_match(line))
@@ -1154,7 +1160,7 @@ impl Mention {
             // The paths the names stand for; a file is named when it or a folder above it is one of them.
             let mut covered = BTreeSet::new();
             let mut must = Vec::new();
-            for (line, text) in (1..).zip(read(doc)?.lines()) {
+            for (line, text) in lines_of(&read(doc)?) {
                 for n in name.captures_iter(text).filter_map(|c| c.get(1)).filter(|n| !n.is_empty()) {
                     found += 1;
                     let path = join(&from, n.as_str());
@@ -1258,11 +1264,19 @@ fn plain(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
 }
 
+/// A byte-order mark. Some editors write one at the start of a file; it is no part of the first line.
+const BOM: char = '\u{feff}';
+
+/// The lines of a file, numbered from 1, without a byte-order mark before the first, which would hide it from a `^`.
+fn lines_of(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    (1..).zip(text.strip_prefix(BOM).unwrap_or(text).lines())
+}
+
 /// The one number the pattern finds in `text`, with its line and as written; none if it finds nothing.
 /// Several matches are an error, even on one line.
 fn number(pattern: &Regex, file: &str, text: &str) -> anyhow::Result<Option<(usize, String, f64)>> {
     let mut found = Vec::new();
-    for (n, line) in (1..).zip(text.lines()) {
+    for (n, line) in lines_of(text) {
         for value in pattern.captures_iter(line).filter_map(|c| c.get(1)) {
             let number = value.as_str().parse::<f64>().ok().filter(|n| n.is_finite());
             found.push((
@@ -1344,6 +1358,34 @@ mod tests {
     fn forbidden_text_is_reported_where_it_is() {
         let got = check(NO_SLEEP, &[("src/a/b.rs", "fn f() {\n    sleep(1);\n}"), ("tests/x.rs", "sleep(1)")]).unwrap();
         assert_eq!(got, ["src/a/b.rs:2: [sleep] wait on the event"]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_line() {
+        let bad = "[[forbid]]\nid = 'bad'\nwhy = 'no'\nfiles = ['*']\npattern = '^BAD'\n";
+        let marked = [("f", "\u{feff}BAD\nBAD")];
+        assert_eq!(check(bad, &marked).unwrap(), ["f:1: [bad] no", "f:2: [bad] no"]);
+        assert_eq!(check(&format!("{bad}tokens = 'rust'\n"), &marked).unwrap(), ["f:1: [bad] no"]);
+        assert_eq!(check(&format!("{bad}unless = '^BAD$'\n"), &marked).unwrap(), [""; 0]);
+        // The mark itself can still be forbidden, at the start of the file only.
+        let mark = bad.replace("^BAD", "^\\x{FEFF}");
+        assert_eq!(check(&mark, &marked).unwrap(), ["f:1: [bad] no"]);
+        assert_eq!(check(&mark, &[("f", "BAD\nBAD")]).unwrap(), [""; 0]);
+        // A mark that comes or goes is no new site.
+        let grow = format!("{bad}may = 'not-grow'\n");
+        assert_eq!(run(&grow, &marked, Some(&[("f", "BAD\nBAD")])).unwrap().problems, []);
+        assert_eq!(run(&grow, &marked, Some(&[("f", "\u{feff}\nBAD")])).unwrap().problems.len(), 3);
+        // Also when the file holds nothing else.
+        assert_eq!(check(&mark, &[("f", "\u{feff}")]).unwrap(), ["f:1: [bad] no"]);
+
+        let agree =
+            "[[agree]]\nid = 'v'\nwhy = 'one version'\nat = [{ file = 'a', pattern = '^v(.+)' }, { file = 'b', pattern = '^v(.+)' }]\n";
+        assert_eq!(check(agree, &[("a", "v1"), ("b", "\u{feff}v2\nv1")]).unwrap().len(), 1);
+        let (problems, notes) = ratchet("", "\u{feff}target: 80%", Some(&[("f", "\u{feff}target: 90%")])).unwrap();
+        assert_eq!((problems.len(), notes), (1, 0));
+        let mention = "[[mention]]\nid = 'map'\nwhy = 'map it'\nfiles = ['src/*.rs']\nin = 'MAP.md'\nas = '^- `([^`]+)`'\n";
+        let files = [("MAP.md", "\u{feff}- `src/a.rs`\n- `src/b.rs`"), ("src/a.rs", ""), ("src/b.rs", "")];
+        assert_eq!(check(mention, &files).unwrap(), [""; 0]);
     }
 
     #[test]

@@ -133,6 +133,9 @@ exist = { as = '^- `([^`]+\.rs)`', from = ["{crate}/src", "{crate}"] }   # ...bu
 Patterns are [regular expressions](https://docs.rs/regex/latest/regex/#syntax), matched a line at a time. In
 globs, `*` stops at `/` and `**` doesn't. It checks the files git tracks and new ones git doesn't ignore.
 
+A UTF-8 byte-order mark at the start of a file is no part of its first line, so `^` matches after it. To forbid the mark
+itself, use a `forbid` with `^\x{FEFF}` and without `tokens`.
+
 With `tokens = "rust"`, a `forbid` matches the file's Rust tokens instead, written out as one line: comments are
 gone, two words keep one space between them and there is no other whitespace, and the paths in strings have `.` and
 `x/..` folded out. So `include_str!(\n    "./../../x",\n)` reads `include_str!("../../x",)`, and a match is reported
