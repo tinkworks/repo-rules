@@ -262,8 +262,8 @@ out with a note on stderr.
 
 `require` and `mention` ask which files there are, and don't take a symlink for a file it doesn't lead to. A symlink counts as the
 file `require` asks for or one its `files` match, or as a file a `mention` document must name, only where it leads to a file git lists or would
-add; one that leads nowhere, to a folder or in a loop is a problem of the rule, at the symlink, and one that leaves the
-repository is an error. A name a `mention` document gives (`as`, or `exist.as`) must exist as the file system finds it:
+add; one that leads nowhere or in a loop is a problem of the rule, at the symlink, one that leads to a folder is left out
+with the note above, and one that leaves the repository is an error. A name a `mention` document gives (`as`, or `exist.as`) must exist as the file system finds it:
 `src/b` with `src/b -> gone` does not exist. A link `[x](guide#nope)` to a symlink `guide -> g.md` is checked against
 the headings of `g.md`.
 
