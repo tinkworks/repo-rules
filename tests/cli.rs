@@ -1,5 +1,7 @@
 //! Runs the built binary on throwaway git repositories, and on this one.
 
+mod external;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
