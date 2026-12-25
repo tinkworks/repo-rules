@@ -120,6 +120,11 @@ at = [
     { file = "src/table.rs", pattern = '^    ([a-z_]+) =>' },
 ]
 
+[[agree]]
+id = "same-lints"
+why = "every crate has the same clippy.toml"
+at = [{ file = "crates/*/clippy.toml" }]    # a glob: every file it matches; no `pattern`: the whole file is the value
+
 [[ratchet]]
 id = "coverage"
 why = "coverage only goes up"
@@ -301,6 +306,14 @@ the headings of `g.md`.
 An `agree` compares every value its patterns find, so one pattern is enough when the values are in one file. Finding
 only one value is an error, but a pattern that stops matching some of them is not noticed.
 
+A place's `file` may be a glob, such as `crates/*/Cargo.toml`: its values are those of every file it matches, each reported
+at its own line, so a new file is checked too. A glob that matches no file, or finds no value in any, is an error; a note
+says how many files have none. Where there is a file of that very name, such as `app/[id]/page.tsx`, it is that file.
+
+Without `pattern`, the value is the whole file: each file must be the same as the first one, line endings too, and one
+that isn't is one problem, at the first line that differs. All places of the rule must then leave `pattern` out, and
+`each`, `after` and `until` can't be used. A file that isn't UTF-8 is an error.
+
 With `each = "in"`, an `agree` doesn't ask for one value: each value of the first place must be one of the values the
 other places find, together. An `allow` entry lets one value of the first place be missing from the rest, and is a
 problem once it is found there or is no longer in the first place.
@@ -313,8 +326,8 @@ With `once = true`, next to `each = "in"` or `each = "set"`, a value found again
 line after its first. `allow` doesn't excuse that.
 
 A place reads its whole file, or with `after`, from the line after the first one `after` matches, and with `until`,
-up to the first line after that which `until` matches. Both are patterns. Every place must find a value, and an
-`after` or `until` that matches no line is an error.
+up to the first line after that which `until` matches. Both are patterns, and with a glob both
+count in each file. Every place must find a value, and an `after` or `until` that matches no line is an error.
 
 In a large repository, start every `files` with a folder, as in `src/**/*.rs`: git then looks for new files only in
 those folders. One rule with `**/*.rs` makes it look everywhere.
@@ -450,7 +463,7 @@ It fetches any address the files name, one inside your network too. [docs/lychee
 | --- | --- |
 | 0 | Every rule holds (a note on stderr says which rules had nothing to compare or excuse) |
 | 1 | A rule is broken, an exception is out of date, a value isn't among those it must be in, a number moved the wrong way, a change added what may not grow, a folder lacks a required file, a file lacks a required match, a document doesn't name a file or names one that is gone, or a boundary crate misses a lint |
-| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` or a `may = "not-grow"` without `--base`, `list --counts` with no rule to count for, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens` or `skip` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, `--external` with no rule that has `external` or without a working `curl`, an `external` with no link to check or a cache git doesn't ignore, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder or whose `files` match nothing, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
+| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` or a `may = "not-grow"` without `--base`, `list --counts` with no rule to count for, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens` or `skip` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, `--external` with no rule that has `external` or without a working `curl`, an `external` with no link to check or a cache git doesn't ignore, an `agree` place with no value, whose glob matches no file or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder or whose `files` match nothing, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
 
 ## Limits
 

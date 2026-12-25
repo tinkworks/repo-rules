@@ -155,9 +155,10 @@ enum Each {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Place {
+    /// A file, or a glob: then the values are those of every file it matches.
     file: String,
-    /// The first group is the value.
-    pattern: String,
+    /// The first group is the value. Without it, the value is the whole file, in every place of the rule.
+    pattern: Option<String>,
     /// Read from the line after the first one this matches.
     after: Option<String>,
     /// Stop at the first line this matches, after `after`.
@@ -452,6 +453,17 @@ impl Rules {
         }
         for a in &rules.agree {
             ensure!(!a.at.is_empty(), "{}: needs a place to look in", a.id);
+            for place in &a.at {
+                place.config().with_context(|| format!("rule `{}`", a.id))?;
+            }
+            if a.whole() {
+                ensure!(a.each == Each::Same, "{}: a place without `pattern` is a whole file, which needs `each = \"same\"`", a.id);
+                ensure!(
+                    a.at.iter().all(|p| p.pattern.is_none()),
+                    "{}: a whole file is no value of a `pattern`: give every place one, or none",
+                    a.id
+                );
+            }
             match a.each {
                 Each::Same => {
                     ensure!(a.allow.is_empty(), "{}: `allow` excuses a value only with `each = \"in\"` or `each = \"set\"`", a.id);
@@ -519,7 +531,14 @@ impl Rules {
             scope.all = true;
             scope.under.push(String::new());
         }
-        // `agree` reads its files by name, so it has nothing to ask.
+        // `agree` reads a file by its name, so it asks only about globs.
+        for r in self.agree.iter().filter(|r| on(&r.id)) {
+            for place in r.at.iter().filter(|p| p.is_glob()) {
+                scope.globs.push(place.glob().with_context(|| format!("rule `{}`", r.id))?);
+                scope.files.push(place.file.clone());
+                scope.under.push(folder(&place.file));
+            }
+        }
         for r in self.ratchet.iter().filter(|r| on(&r.id)) {
             scope.files.push(r.file.clone());
             scope.under.push(r.file.clone());
@@ -599,7 +618,7 @@ impl Rules {
             r.check(paths, tree, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.agree.iter().filter(|r| on(&r.id)) {
-            r.check(read, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
+            r.check(paths, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.ratchet.iter().filter(|r| on(&r.id)) {
             let base = need(&mut base).with_context(|| format!("rule `{}`", r.id))?;
@@ -1079,11 +1098,44 @@ impl Link {
 }
 
 impl Agree {
-    fn check(&self, read: &mut Read<'_>, problems: &mut Vec<Problem>) -> anyhow::Result<()> {
-        let mut found = Vec::new();
-        for place in &self.at {
-            found.push(place.values(read)?);
+    /// Whether the values are whole files.
+    fn whole(&self) -> bool {
+        self.at.iter().any(|p| p.pattern.is_none())
+    }
+
+    fn check(&self, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
+        if self.whole() {
+            return self.identical(paths, read, &mut out.problems);
         }
+        let mut found = Vec::new();
+        // What two places read alike is one value: compared with itself, it would agree forever.
+        let mut seen = HashSet::new();
+        for place in &self.at {
+            let files = place.files(paths)?;
+            let (mut values, mut without) = (Vec::new(), Vec::new());
+            for file in &files {
+                let here = place.values(file, read)?;
+                if here.is_empty() {
+                    without.push(*file);
+                }
+                if self.each != Each::Same || seen.insert((*file, &place.pattern, &place.after, &place.until)) {
+                    values.extend(here);
+                }
+            }
+            let pattern = place.pattern.as_deref().unwrap_or_default();
+            ensure!(without.len() < files.len(), "`{pattern}` matches nothing in {}", place.file);
+            if let Some(first) = without.first() {
+                out.notes.push(format!(
+                    "[{}] `{pattern}` matches nothing in {} of the {} files of `{}`, {first} the first",
+                    self.id,
+                    without.len(),
+                    files.len(),
+                    place.file
+                ));
+            }
+            found.push(values);
+        }
+        let problems = &mut out.problems;
         if self.once {
             self.repeated(&found, problems);
         }
@@ -1091,6 +1143,31 @@ impl Agree {
             Each::Same => self.same(&found, problems)?,
             Each::In => self.excuse(self.within(&found), problems),
             Each::Set => self.excuse(self.unshared(&found), problems),
+        }
+        Ok(())
+    }
+
+    /// Every file has the text of the first one: another is a problem, once, at the first line that differs.
+    fn identical(&self, paths: &[String], read: &mut Read<'_>, problems: &mut Vec<Problem>) -> anyhow::Result<()> {
+        let mut files = Vec::new();
+        for place in &self.at {
+            files.extend(place.files(paths)?);
+        }
+        let mut seen = HashSet::new();
+        files.retain(|file| seen.insert(*file));
+        ensure!(files.len() > 1, "found one file, so there is nothing to compare it with");
+        let mut text = |file: &str| {
+            let text = read(file)?;
+            // The reader puts this mark in place of what isn't text, so two files that differ there would look the same.
+            ensure!(!text.contains(char::REPLACEMENT_CHARACTER), "{file} isn't UTF-8 (or holds U+FFFD), so it can't be compared");
+            Ok(text)
+        };
+        let first = files[0];
+        let want = text(first)?;
+        for file in &files[1..] {
+            if let Some((line, message)) = difference(&text(file)?, &want, first) {
+                problems.push(Problem { at: format!("{file}:{line}"), id: self.id.clone(), message: format!("{message}: {}", self.why) });
+            }
         }
         Ok(())
     }
@@ -1148,7 +1225,7 @@ impl Agree {
         // Two places in one file are told apart by their patterns.
         let name = |place: &Place| match self.at.iter().filter(|p| p.file == place.file).count() {
             1 => place.file.clone(),
-            _ => format!("{} (`{}`)", place.file, place.pattern),
+            _ => format!("{} (`{}`)", place.file, place.pattern.as_deref().unwrap_or_default()),
         };
         let mut seen = HashSet::new();
         let mut missing = Vec::new();
@@ -1190,18 +1267,68 @@ struct Missing<'a> {
     says: String,
 }
 
+/// The first line where a file's text is not that of the file `first`, and how they differ there.
+fn difference(text: &str, want: &str, first: &str) -> Option<(usize, String)> {
+    let (mut here, mut there) = (text.split_inclusive('\n'), want.split_inclusive('\n'));
+    let shown = |line: &str| line.trim_end_matches(['\r', '\n']).to_owned();
+    for n in 1.. {
+        return Some(match (here.next(), there.next()) {
+            (None, None) => return None,
+            (a, b) if a == b => continue,
+            (Some(a), Some(b)) if shown(a) == shown(b) => (n, format!("the line ends differently here and at {first}:{n}")),
+            (Some(a), Some(b)) => (n, format!("`{}` here, `{}` at {first}:{n}", shown(a), shown(b))),
+            (Some(a), None) => (n, format!("`{}` here, where {first} has ended", shown(a))),
+            // There is no such line here, so it is said at the last one.
+            (None, b) => ((n - 1).max(1), format!("the file ends here, `{}` at {first}:{n}", shown(b.unwrap_or_default()))),
+        });
+    }
+    None
+}
+
 impl Place {
-    /// Every value the pattern finds between `after` and `until`, with its `file:line`. None is an error.
-    fn values(&self, read: &mut Read<'_>) -> anyhow::Result<Vec<(String, String)>> {
-        let pattern = one_group(&self.pattern)?;
+    fn config(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.pattern.is_some() || (self.after.is_none() && self.until.is_none()),
+            "`after` and `until` say where `pattern` looks, and without it the value is the whole file"
+        );
+        if self.is_glob() {
+            ensure!(!self.file.split('/').any(|part| part == ".."), "`{}` leads out of the folder being checked", self.file);
+            self.glob()?;
+        }
+        Ok(())
+    }
+
+    /// Whether `file` has a wildcard. It may still be a file's own name, such as `app/[id]/page.tsx`.
+    fn is_glob(&self) -> bool {
+        self.file.contains(['*', '?', '[', '{'])
+    }
+
+    fn glob(&self) -> anyhow::Result<Globs> {
+        Ok(Globs { names: globs([&self.file])?, out: GlobSet::empty() })
+    }
+
+    /// The files to read: the one of that very name, or else those of `paths` the glob matches. None is an error.
+    fn files<'a>(&'a self, paths: &'a [String]) -> anyhow::Result<Vec<&'a str>> {
+        if !self.is_glob() || paths.contains(&self.file) {
+            return Ok(vec![&self.file]);
+        }
+        let glob = self.glob()?;
+        let files: Vec<&str> = paths.iter().map(String::as_str).filter(|p| glob.is_match(p)).collect();
+        ensure!(!files.is_empty(), "`{}` matches no file", self.file);
+        Ok(files)
+    }
+
+    /// Every value the pattern finds in `file` between `after` and `until`, with its `file:line`.
+    fn values(&self, file: &str, read: &mut Read<'_>) -> anyhow::Result<Vec<(String, String)>> {
+        let pattern = one_group(self.pattern.as_deref().unwrap_or_default())?;
         let after = self.after.as_deref().map(Regex::new).transpose()?;
         let until = self.until.as_deref().map(Regex::new).transpose()?;
-        let text = read(&self.file)?;
+        let text = read(file)?;
         let mut lines = lines_of(&text);
         if let Some(after) = &after {
             lines
                 .find(|(_, line)| after.is_match(line))
-                .with_context(|| format!("`after` `{}` matches no line in {}", after.as_str(), self.file))?;
+                .with_context(|| format!("`after` `{}` matches no line in {}", after.as_str(), file))?;
         }
         let mut found = Vec::new();
         let mut ended = until.is_none();
@@ -1210,12 +1337,9 @@ impl Place {
                 ended = true;
                 break;
             }
-            found.extend(
-                pattern.captures_iter(line).filter_map(|c| c.get(1)).map(|v| (v.as_str().to_owned(), format!("{}:{n}", self.file))),
-            );
+            found.extend(pattern.captures_iter(line).filter_map(|c| c.get(1)).map(|v| (v.as_str().to_owned(), format!("{file}:{n}"))));
         }
-        ensure!(ended, "`until` `{}` matches no line after the start in {}", self.until.as_deref().unwrap_or_default(), self.file);
-        ensure!(!found.is_empty(), "`{}` matches nothing in {}", self.pattern, self.file);
+        ensure!(ended, "`until` `{}` matches no line after the start in {}", self.until.as_deref().unwrap_or_default(), file);
         Ok(found)
     }
 }
@@ -2208,6 +2332,88 @@ mod tests {
         assert!(check(rules, &[("a.toml", "x = { rev = \"a1\" }")]).is_err(), "one value agrees with itself forever");
     }
 
+    const MSRVS: &str = "[[agree]]\nid = 'msrv'\nwhy = 'one version'\nat = [\n\
+        { file = 'crates/a/clippy.toml', pattern = '^msrv = \"(.+)\"' },\n\
+        { file = 'crates/*/clippy.toml', pattern = '^msrv = \"(.+)\"' },\n]\n";
+
+    #[test]
+    fn a_place_can_be_every_file_a_glob_matches() {
+        let a = ("crates/a/clippy.toml", "msrv = \"1.85\"\n");
+        let got = check(MSRVS, &[a, ("crates/b/clippy.toml", "msrv = \"1.84\"\n"), ("crates/c/d/clippy.toml", "msrv = \"1\"")]).unwrap();
+        assert_eq!(got, ["crates/b/clippy.toml:1: [msrv] `1.84` here, `1.85` at crates/a/clippy.toml:1: one version"]);
+        assert!(check(MSRVS, &[a]).is_err(), "a file that both places read agrees with itself forever");
+        // A file with no value is said, and is an error only when no file has one.
+        let (problems, notes) = both(MSRVS, &[a, ("crates/b/clippy.toml", a.1), ("crates/c/clippy.toml", "")]);
+        assert_eq!(problems, [""; 0]);
+        let note =
+            "[msrv] `^msrv = \"(.+)\"` matches nothing in 1 of the 3 files of `crates/*/clippy.toml`, crates/c/clippy.toml the first";
+        assert_eq!(notes, [note]);
+        let error = |rules: &str, files: &[(&str, &str)]| format!("{:#}", check(rules, files).expect_err("can't check"));
+        let libs = MSRVS.replace("crates/*/", "libs/*/");
+        assert!(error(&libs, &[a]).contains("`libs/*/clippy.toml` matches no file"));
+        assert!(error(&libs, &[a, ("libs/x/clippy.toml", "")]).contains("matches nothing in libs/*/clippy.toml"));
+    }
+
+    #[test]
+    fn a_glob_is_one_place_of_an_in_or_a_set() {
+        let rules = |each: &str| {
+            format!(
+                "[[agree]]\nid = 's'\nwhy = 'listed'\neach = '{each}'\nat = [\n\
+                 {{ file = 'list', pattern = '^(\\w+)' }},\n{{ file = 'src/*.rs', pattern = '^fn (\\w+)' }},\n]\n"
+            )
+        };
+        let files = [("list", "a\nb\nc\n"), ("src/x.rs", "fn a\n"), ("src/y.rs", "fn b\n\nfn d\n")];
+        assert_eq!(check(&rules("in"), &files).unwrap(), ["list:3: [s] `c` is not one of the values in src/*.rs: listed"]);
+        let got = check(&rules("set"), &files).unwrap();
+        assert_eq!(got, ["list:3: [s] `c` is missing from src/*.rs: listed", "src/y.rs:3: [s] `d` is missing from list: listed"]);
+    }
+
+    #[test]
+    fn a_file_whose_name_reads_as_a_glob_is_that_file() {
+        let rules =
+            "[[agree]]\nid = 'v'\nwhy = 'same'\nat = [{ file = 'app/[id]/p', pattern = '(.+)' }, { file = 'q', pattern = '(.+)' }]\n";
+        let files = [("app/[id]/p", "1"), ("app/i/p", "2"), ("q", "1")];
+        assert_eq!(check(rules, &files).unwrap(), [""; 0]);
+        assert_eq!(check(rules, &files[1..]).unwrap(), ["q:1: [v] `1` here, `2` at app/i/p:1: same"]);
+        assert!(Rules::parse(rules).unwrap().scope(&[]).unwrap().has("app/[id]/p"));
+    }
+
+    #[test]
+    fn whole_files_are_the_same_or_differ_at_a_line() {
+        let rules = "[[agree]]\nid = 'lints'\nwhy = 'one file'\nat = [{ file = 'c/*/x' }]\n";
+        let second = |text: &str| check(rules, &[("c/a/x", "1\n2\n"), ("c/b/x", text)]).unwrap();
+        assert_eq!(second("1\n2\n"), [""; 0]);
+        assert_eq!(second("1\n3\n4\n"), ["c/b/x:2: [lints] `3` here, `2` at c/a/x:2: one file"]);
+        assert_eq!(second("1\n2\n3\n"), ["c/b/x:3: [lints] `3` here, where c/a/x has ended: one file"]);
+        assert_eq!(second("1\n"), ["c/b/x:1: [lints] the file ends here, `2` at c/a/x:2: one file"]);
+        assert_eq!(second(""), ["c/b/x:1: [lints] the file ends here, `1` at c/a/x:1: one file"]);
+        for ends in ["1\n2", "1\n2\r\n"] {
+            assert_eq!(second(ends), ["c/b/x:2: [lints] the line ends differently here and at c/a/x:2: one file"]);
+        }
+        // The reference can be named first, and is then compared with the rest once.
+        let named = rules.replace("[{ file", "[{ file = 'c/b/x' }, { file");
+        let got = check(&named, &[("c/a/x", "1"), ("c/b/x", "2")]).unwrap();
+        assert_eq!(got, ["c/a/x:1: [lints] `1` here, `2` at c/b/x:1: one file"]);
+        assert!(check(&named, &[("c/b/x", "2")]).is_err(), "one file is the same as itself forever");
+        assert!(check(rules, &[("c/a/x", "\u{fffd}"), ("c/b/x", "\u{fffd}")]).is_err(), "bytes that aren't text can't be compared");
+    }
+
+    #[test]
+    fn a_whole_file_is_compared_only_with_whole_files() {
+        let rule = |extra: &str, at: &str| format!("[[agree]]\nid = 'a'\nwhy = ''\n{extra}\nat = [{at}]\n");
+        assert!(Rules::parse(&rule("", "{ file = 'a' }, { file = 'b' }")).is_ok());
+        for bad in [
+            rule("each = 'set'", "{ file = 'a' }, { file = 'b' }"),
+            rule("each = 'in'", "{ file = 'a' }, { file = 'b' }"),
+            rule("", "{ file = 'a' }, { file = 'b', pattern = '(.)' }"),
+            rule("", "{ file = 'a', after = 'x' }, { file = 'b' }"),
+            rule("", "{ file = 'a' }, { file = 'b', until = 'x' }"),
+            rule("", "{ file = '../*/a' }"),
+        ] {
+            assert!(Rules::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
     const PORTING: &str = "[[agree]]\nid = 'porting'\nwhy = 'name a method that exists'\neach = 'in'\nat = [\n\
         { file = 'map.md', pattern = '^\\| [^|]*\\| `([a-z_]+)`', after = '^## Porting map' },\n\
         { file = 'methods.rs', pattern = '^    \\(\"([a-z_]+)\",', after = 'METHODS', until = '^\\];' },\n\
@@ -2313,7 +2519,7 @@ mod tests {
         ))
         .unwrap();
         let only = |id: &str| rules.scope(&[id.to_owned()]).unwrap();
-        assert!(only("b").under.is_empty(), "`agree` asks nothing");
+        assert!(only("b").under.is_empty(), "`agree` asks nothing about a file it names");
         assert!(only("c").has("[c].yml") && !only("c").has("c.yml"), "a ratchet's file is a name, not a glob");
         assert_eq!(rules.scope(&[]).unwrap().under.len(), only(rules.list().next().unwrap().0).under.len() + 1);
     }
