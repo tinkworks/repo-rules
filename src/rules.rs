@@ -1,5 +1,6 @@
 //! The rules file, and checking it against the files' text.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use anyhow::{Context, bail, ensure};
@@ -46,6 +47,16 @@ struct Forbid {
     allow: Vec<Allow>,
     /// Each `allow` entry is one crate that may use what the pattern forbids, and sets these lints.
     boundary: Option<Boundary>,
+    /// Let old text stay, and forbid only more of it in the files a change touches.
+    may: Option<Growth>,
+}
+
+/// How much forbidden text a change may leave.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "kebab-case")]
+enum Growth {
+    /// No more than the files it touches had before.
+    NotGrow,
 }
 
 /// What a boundary crate must set in its manifest.
@@ -291,7 +302,26 @@ pub struct Base<'a> {
     pub rev: &'a str,
     /// Reads a file at the base: its text, or `None` if the base doesn't have it.
     pub read: &'a mut (dyn FnMut(&str) -> anyhow::Result<Option<String>> + 'a),
+    /// What changed since, for `forbid` rules with `may = "not-grow"`. It is asked at most once.
+    pub changes: &'a mut Changes<'a>,
 }
+
+/// Gives the files that differ from the base, of those whose path the function it is given wants.
+///
+/// That is every path whose file was added, edited, replaced or deleted, new files git doesn't track yet among them. A
+/// renamed file is two: its old path and its new one. A file left out is not checked, so a caller that can't tell is an `Err`.
+pub type Changes<'a> = dyn FnMut(&dyn Fn(&str) -> bool) -> anyhow::Result<Vec<Change>> + 'a;
+
+/// A file that differs from the base.
+pub struct Change {
+    /// Its path relative to the repository.
+    pub path: String,
+    /// Its text at the base, or `None` if the base has no regular file there.
+    pub was: Option<String>,
+}
+
+/// A rule's id, and how many lines each file has that its pattern finds: the most first.
+pub type Count<'a> = (&'a str, Vec<(&'a str, usize)>);
 
 /// Which files some rules look at, so that nobody lists or stats the rest of the repository.
 #[derive(Default)]
@@ -358,6 +388,7 @@ impl Rules {
             bail!("{}: `unless` excuses a line, and with `tokens` there are no lines", r.id);
         }
         for r in &rules.forbid {
+            ensure!(r.may.is_none() || r.boundary.is_none(), "{}: `boundary` says who may use it, so it can't have `may`", r.id);
             r.boundary_config().with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in &rules.link {
@@ -391,6 +422,18 @@ impl Rules {
         let require = self.require.iter().map(|r| (r.id.as_str(), r.why.as_str()));
         let mention = self.mention.iter().map(|r| (r.id.as_str(), r.why.as_str()));
         forbid.chain(link).chain(agree).chain(ratchet).chain(require).chain(mention)
+    }
+
+    /// The ids of the rules [`counts`](Self::counts) counts for: each `forbid` with `may = "not-grow"`.
+    pub fn counted(&self) -> impl Iterator<Item = &str> {
+        self.forbid.iter().filter(|r| r.may.is_some()).map(|r| r.id.as_str())
+    }
+
+    /// How many lines each file has now that a [`counted`](Self::counted) rule finds, for every such rule. The arguments are
+    /// those of [`check`](Self::check), with `paths` in the scope of those rules.
+    pub fn counts<'a>(&'a self, paths: &'a [String], tree: &Tree<'_>, read: &mut Read<'_>) -> anyhow::Result<Vec<Count<'a>>> {
+        let counted = self.forbid.iter().filter(|r| r.may.is_some());
+        counted.map(|r| Ok((r.id.as_str(), r.count(paths, tree, read).with_context(|| format!("rule `{}`", r.id))?))).collect()
     }
 
     /// The files the rules named in `only` (all of them if empty) ask git about.
@@ -437,7 +480,7 @@ impl Rules {
     ///
     /// `paths` are the files in their [`scope`](Self::scope), a symlink to a file among them; `tree` is what git lists, to follow
     /// symlinks and to resolve links. `read` gives a file's text, from disk or anywhere else.
-    /// A rule about change (`ratchet`) needs `base`; without one it is an error. `read` must serve any repository path
+    /// A rule about change (`ratchet`, or `forbid` with `may`) needs `base`; without one it is an error. `read` must serve any repository path
     /// (see [`Read`]); a ratchet's file must also be in `paths`, which is the list of files git tracks for a command line caller.
     pub fn check(
         &self,
@@ -453,7 +496,19 @@ impl Rules {
         let on = |id: &String| only.is_empty() || only.contains(id);
         let mut out = Checked::default();
         for r in self.forbid.iter().filter(|r| on(&r.id)) {
-            r.check(paths, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
+            if r.may.is_none() {
+                r.check(paths, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
+            }
+        }
+        let growing: Vec<&Forbid> = self.forbid.iter().filter(|r| r.may.is_some() && on(&r.id)).collect();
+        if let Some(first) = growing.first() {
+            let base = need(&mut base).with_context(|| format!("rule `{}`", first.id))?;
+            let files = globs(growing.iter().flat_map(|r| &r.files))?;
+            let changes = (base.changes)(&|path| files.is_match(path)).with_context(|| format!("what changed since {}", base.rev))?;
+            let now: HashSet<&str> = paths.iter().map(String::as_str).collect();
+            for r in growing {
+                r.check_growth(paths, &now, &changes, base.rev, tree, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
+            }
         }
         for r in self.link.iter().filter(|r| on(&r.id)) {
             r.check(paths, tree, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
@@ -506,14 +561,156 @@ fn real_files(
     Ok(files)
 }
 
+/// Finds what a `forbid` forbids in a file's text.
+struct Finder {
+    pattern: Regex,
+    unless: Option<Regex>,
+    tokens: Option<Lexer>,
+}
+
+impl Finder {
+    /// The lines with forbidden text, and whether the pattern matched at all, excused lines too.
+    fn lines(&self, path: &str, text: &str) -> anyhow::Result<(Vec<usize>, bool)> {
+        let mut found = false;
+        let mut lines = Vec::new();
+        match self.tokens {
+            None => {
+                for (n, raw) in (1..).zip(text.lines()) {
+                    let line = if n == 1 { raw.strip_prefix(BOM).unwrap_or(raw) } else { raw };
+                    // Line 1 also as it is in the file: a rule may forbid the byte-order mark itself.
+                    let matches = |p: &Regex| p.is_match(line) || (line.len() < raw.len() && p.is_match(raw));
+                    if !matches(&self.pattern) {
+                        continue;
+                    }
+                    found = true;
+                    if !self.unless.as_ref().is_some_and(matches) {
+                        lines.push(n);
+                    }
+                }
+            }
+            Some(Lexer::Rust) => {
+                let tokens = Tokens::rust(text).with_context(|| format!("reading {path} as Rust tokens"))?;
+                lines.extend(self.pattern.find_iter(&tokens.text).map(|m| tokens.line(m.start())));
+                lines.dedup();
+                found = !lines.is_empty();
+            }
+        }
+        Ok((lines, found))
+    }
+}
+
 impl Forbid {
-    fn check(&self, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
-        let files = globs(&self.files)?;
-        let allow = globs(self.allow.iter().map(|a| &a.files))?;
-        let pattern = Regex::new(&self.pattern)?;
+    fn finder(&self) -> anyhow::Result<Finder> {
         let unless = self.unless.as_deref().map(Regex::new).transpose()?;
         // An empty pattern, say: it would excuse every line.
         ensure!(!unless.as_ref().is_some_and(|u| u.is_match("")), "`unless` matches an empty line");
+        Ok(Finder { pattern: Regex::new(&self.pattern)?, unless, tokens: self.tokens })
+    }
+
+    /// With `may = "not-grow"`: the files a change touches have, together, no more forbidden lines than they had. `now` is
+    /// `paths` as a set. Only the changed files are read, and those `allow` names, to tell whether an entry is still needed.
+    #[expect(clippy::too_many_arguments, reason = "what a rule can read, and the change")]
+    fn check_growth(
+        &self,
+        paths: &[String],
+        now: &HashSet<&str>,
+        changes: &[Change],
+        rev: &str,
+        tree: &Tree<'_>,
+        read: &mut Read<'_>,
+        out: &mut Checked,
+    ) -> anyhow::Result<()> {
+        let files = globs(&self.files)?;
+        let allow = globs(self.allow.iter().map(|a| &a.files))?;
+        let finder = self.finder()?;
+        // A rule that looks at nothing would pass forever.
+        ensure!(paths.iter().any(|p| files.is_match(p)), "`files` matches no file");
+        let (mut before, mut after) = (0, 0);
+        let mut compared = false;
+        let mut sites = Vec::new();
+        for change in changes.iter().filter(|c| files.is_match(&c.path) && !allow.is_match(&c.path)) {
+            let path = change.path.as_str();
+            let was = match &change.was {
+                Some(text) => finder.lines(path, text).with_context(|| format!("{path} at {rev}"))?.0.len(),
+                None => 0,
+            };
+            before += was;
+            let is_link = now.contains(path) && tree.is_symlink(path)?;
+            if is_link {
+                // Its text is another file's, which has its own count.
+                out.notes.push(format!("[{}] {path} is a symlink, so nothing in it was counted", self.id));
+            }
+            compared |= !is_link || change.was.is_some();
+            if is_link || !now.contains(path) {
+                continue;
+            }
+            let lines = finder.lines(path, &read(path)?)?.0;
+            after += lines.len();
+            if lines.len() > was {
+                sites.extend(lines.into_iter().map(|n| format!("{path}:{n}")));
+            }
+        }
+        if !compared {
+            out.notes.push(format!("[{}] no file it counts in changed since {rev}, nothing was compared", self.id));
+        }
+        if after > before {
+            out.problems.extend(sites.into_iter().map(|at| Problem { at, id: self.id.clone(), message: self.why.clone() }));
+            out.problems.push(Problem {
+                at: format!("since {rev}"),
+                id: self.id.clone(),
+                message: format!("{before} before, {after} now in the files that changed; a change may not add one"),
+            });
+        }
+        for (i, a) in self.allow.iter().enumerate() {
+            let mut used = false;
+            for path in paths.iter().filter(|p| files.is_match(p) && allow.matches(p).contains(&i)) {
+                used = !finder.lines(path, &read(path)?)?.0.is_empty();
+                if used {
+                    break;
+                }
+            }
+            if !used {
+                out.problems.push(self.unneeded(a));
+            }
+        }
+        Ok(())
+    }
+
+    /// The forbidden lines of each file that has some, outside the exceptions: the most first.
+    fn count<'p>(&self, paths: &'p [String], tree: &Tree<'_>, read: &mut Read<'_>) -> anyhow::Result<Vec<(&'p str, usize)>> {
+        let files = globs(&self.files)?;
+        let allow = globs(self.allow.iter().map(|a| &a.files))?;
+        let finder = self.finder()?;
+        let mut looked = false;
+        let mut counts = Vec::new();
+        for path in paths.iter().filter(|p| files.is_match(p)) {
+            looked = true;
+            if allow.is_match(path) || tree.is_symlink(path)? {
+                continue;
+            }
+            let n = finder.lines(path, &read(path)?)?.0.len();
+            if n > 0 {
+                counts.push((path.as_str(), n));
+            }
+        }
+        ensure!(looked, "`files` matches no file");
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        Ok(counts)
+    }
+
+    /// An exception with nothing to excuse.
+    fn unneeded(&self, a: &Allow) -> Problem {
+        Problem {
+            at: format!("allow `{}`", a.files),
+            id: self.id.clone(),
+            message: format!("nothing there needs this exception any more; delete it ({})", a.why),
+        }
+    }
+
+    fn check(&self, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
+        let files = globs(&self.files)?;
+        let allow = globs(self.allow.iter().map(|a| &a.files))?;
+        let finder = self.finder()?;
         let mut found = false;
         let mut used = vec![false; self.allow.len()];
         let mut looked = false;
@@ -521,28 +718,8 @@ impl Forbid {
             looked = true;
             let allowed = allow.matches(path);
             let text = read(path)?;
-            let mut lines = Vec::new();
-            match self.tokens {
-                None => {
-                    for (n, raw) in (1..).zip(text.lines()) {
-                        let line = if n == 1 { raw.strip_prefix(BOM).unwrap_or(raw) } else { raw };
-                        // Line 1 also as it is in the file: a rule may forbid the byte-order mark itself.
-                        let matches = |p: &Regex| p.is_match(line) || (line.len() < raw.len() && p.is_match(raw));
-                        if !matches(&pattern) {
-                            continue;
-                        }
-                        found = true;
-                        if !unless.as_ref().is_some_and(matches) {
-                            lines.push(n);
-                        }
-                    }
-                }
-                Some(Lexer::Rust) => {
-                    let tokens = Tokens::rust(&text).with_context(|| format!("reading {path} as Rust tokens"))?;
-                    lines.extend(pattern.find_iter(&tokens.text).map(|m| tokens.line(m.start())));
-                    lines.dedup();
-                }
-            }
+            let (lines, matched) = finder.lines(path, &text)?;
+            found |= matched;
             for n in lines {
                 for &i in &allowed {
                     used[i] = true;
@@ -555,20 +732,14 @@ impl Forbid {
         // A rule that looks at nothing would pass forever.
         ensure!(looked, "`files` matches no file");
         // With `unless`, lines that match are expected, so none at all is worth saying.
-        if unless.is_some() && !found {
+        if self.unless.is_some() && !found {
             out.notes.push(format!("[{}] `{}` matches nothing, so `unless` was not needed", self.id, self.pattern));
         }
         match &self.boundary {
             // With a boundary, each entry is a crate and gets its own, more precise, stale report.
             Some(boundary) => self.check_boundary(boundary, paths, read, out)?,
             None => {
-                for (a, _) in self.allow.iter().zip(used).filter(|(_, used)| !used) {
-                    out.problems.push(Problem {
-                        at: format!("allow `{}`", a.files),
-                        id: self.id.clone(),
-                        message: format!("nothing there needs this exception any more; delete it ({})", a.why),
-                    });
-                }
+                out.problems.extend(self.allow.iter().zip(used).filter(|(_, used)| !used).map(|(a, _)| self.unneeded(a)));
             }
         }
         Ok(())
@@ -1169,6 +1340,8 @@ pub(crate) fn globs<S: AsRef<str>>(patterns: impl IntoIterator<Item = S>) -> any
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::tree::Entry;
 
@@ -1179,7 +1352,14 @@ mod tests {
             Ok(file.1.to_owned())
         };
         let mut at_base = |path: &str| Ok(base.and_then(|b| b.iter().find(|(p, _)| *p == path)).map(|f| f.1.to_owned()));
-        let base = base.map(|_| Base { rev: "abc123", read: &mut at_base });
+        let mut changes = |wanted: &dyn Fn(&str) -> bool| {
+            let find = |files: &[(&str, &str)], path: &str| files.iter().find(|(p, _)| *p == path).map(|f| f.1.to_owned());
+            let was = base.unwrap_or_default();
+            let all: BTreeSet<&str> = files.iter().chain(was).map(|f| f.0).filter(|p| wanted(p)).collect();
+            let changed = all.into_iter().filter(|p| find(files, p) != find(was, p));
+            Ok(changed.map(|p| Change { path: p.to_owned(), was: find(was, p) }).collect())
+        };
+        let base = base.map(|_| Base { rev: "abc123", read: &mut at_base, changes: &mut changes });
         let tree = Tree::new(paths.iter().map(|p| (p.clone(), Entry::File)));
         Rules::parse(rules)?.check(&[], &paths, &tree, &mut read, base)
     }
@@ -1214,6 +1394,10 @@ mod tests {
         let mark = bad.replace("^BAD", "^\\x{FEFF}");
         assert_eq!(check(&mark, &marked).unwrap(), ["f:1: [bad] no"]);
         assert_eq!(check(&mark, &[("f", "BAD\nBAD")]).unwrap(), [""; 0]);
+        // A mark that comes or goes is no new site.
+        let grow = format!("{bad}may = 'not-grow'\n");
+        assert_eq!(run(&grow, &marked, Some(&[("f", "BAD\nBAD")])).unwrap().problems, []);
+        assert_eq!(run(&grow, &marked, Some(&[("f", "\u{feff}\nBAD")])).unwrap().problems.len(), 3);
         // Also when the file holds nothing else.
         assert_eq!(check(&mark, &[("f", "\u{feff}")]).unwrap(), ["f:1: [bad] no"]);
 
@@ -1233,6 +1417,65 @@ mod tests {
         assert_eq!(check(&rules, &[("src/clock.rs", "sleep(1)")]).unwrap(), [""; 0]);
         let got = check(&rules, &[("src/clock.rs", "fn f() {}")]).unwrap();
         assert_eq!(got, ["allow `src/clock.rs`: [sleep] nothing there needs this exception any more; delete it (the one clock)"]);
+    }
+
+    /// Problems and notes of one `forbid` that may not grow, now and at the base.
+    fn growth(extra: &str, now: &[(&str, &str)], was: &[(&str, &str)]) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+        let got = run(&format!("{NO_SLEEP}may = 'not-grow'\n{extra}"), now, Some(was))?;
+        Ok((got.problems.iter().map(ToString::to_string).collect(), got.notes))
+    }
+
+    const OLD: (&str, &str) = ("src/a.rs", "sleep(1)\nsleep(2)\n");
+
+    #[test]
+    fn a_new_site_is_reported_and_old_ones_are_not() {
+        let (problems, notes) = growth("", &[OLD, ("src/b.rs", "sleep(3)")], &[OLD]).unwrap();
+        let since = "since abc123: [sleep] 0 before, 1 now in the files that changed; a change may not add one";
+        assert_eq!(problems, ["src/b.rs:1: [sleep] wait on the event", since]);
+        assert!(notes.is_empty(), "{notes:?}");
+        // A touched file whose count didn't rise is in the sum, not in the list.
+        let (problems, _) = growth("", &[("src/a.rs", "\nsleep(1)\nsleep(2)"), ("src/b.rs", "sleep(3)")], &[OLD]).unwrap();
+        let since = "since abc123: [sleep] 2 before, 3 now in the files that changed; a change may not add one";
+        assert_eq!(problems, ["src/b.rs:1: [sleep] wait on the event", since]);
+    }
+
+    #[test]
+    fn sites_may_move_between_the_files_a_change_touches() {
+        let clean = [""; 0];
+        let moved = [("src/a.rs", "sleep(1)"), ("src/b.rs", "sleep(2)")];
+        assert_eq!(growth("", &moved, &[OLD]).unwrap().0, clean, "one moved");
+        assert_eq!(growth("", &[("src/b.rs", OLD.1)], &[OLD]).unwrap().0, clean, "renamed");
+        assert_eq!(growth("", &[("src/b.rs", "sleep(1)\nsleep(2)\nsleep(3)")], &[OLD]).unwrap().0.len(), 4, "renamed, with one more");
+        assert_eq!(growth("", &[("src/b.rs", "")], &[OLD, ("src/b.rs", "")]).unwrap().0, clean, "deleted");
+        // What the rule doesn't read at the base brings its sites in.
+        assert_eq!(growth("", &[("src/a.rs", "sleep(1)")], &[("old/a.rs", "sleep(1)")]).unwrap().0.len(), 2);
+    }
+
+    #[test]
+    fn growth_keeps_unless_tokens_and_allow() {
+        let b = |text: &'static str| [("src/a.rs", "sleep(0)"), ("src/b.rs", text)];
+        let count = |extra: &str, now: &'static str, was: &'static str| growth(extra, &b(now), &b(was)).unwrap().0.len();
+        assert_eq!(count("unless = 'ok'\n", "sleep(1) // ok", ""), 0);
+        assert_eq!(count("unless = 'ok'\n", "sleep(1)", "sleep(1) // ok"), 2);
+        assert_eq!(count("tokens = 'rust'\n", "sleep\n(1)", "// sleep(1)"), 2);
+        let allow = |file: &str| format!("allow = [{{ files = 'src/{file}.rs', why = 'the clock' }}]\n");
+        assert_eq!(count(&allow("b"), "sleep(1)", ""), 0);
+        assert_eq!(count(&allow("a"), "sleep(1)", ""), 2);
+        // Stale, though nothing changed.
+        let (problems, _) = growth(&allow("b"), &b(""), &b("")).unwrap();
+        assert_eq!(problems, ["allow `src/b.rs`: [sleep] nothing there needs this exception any more; delete it (the clock)"]);
+    }
+
+    #[test]
+    fn growth_that_compares_nothing_says_so_and_what_can_not_be_checked_is_an_error() {
+        let (problems, notes) = growth("", &[OLD, ("x", "1")], &[OLD]).unwrap();
+        assert_eq!((problems.len(), notes), (0, vec!["[sleep] no file it counts in changed since abc123, nothing was compared".into()]));
+        let rules = format!("{NO_SLEEP}may = 'not-grow'\n");
+        assert!(format!("{:#}", check(&rules, &[OLD]).unwrap_err()).contains("--base"));
+        assert!(growth("", &[("x", "")], &[OLD]).is_err(), "no file");
+        assert!(growth("tokens = 'rust'\n", &[OLD], &[("src/a.rs", "\"")]).is_err(), "no tokens at the base");
+        assert!(Rules::parse(&format!("{NO_SLEEP}may = 'rise'\n")).is_err());
+        assert!(Rules::parse(&format!("{}may = 'not-grow'\n", boundary("'rust::x'"))).is_err());
     }
 
     #[test]
@@ -1408,7 +1651,7 @@ mod tests {
         let rules = Rules::parse("[[ratchet]]\nid = 'a'\nwhy = ''\nfile = 'f'\npattern = '(\\d+)%'\nmay = 'rise'\n").unwrap();
         let mut read = |_: &str| Ok("80%".to_owned());
         let mut at_base = |_: &str| Ok(None);
-        let base = Some(Base { rev: "abc123", read: &mut at_base });
+        let base = Some(Base { rev: "abc123", read: &mut at_base, changes: &mut |_| Ok(Vec::new()) });
         let err = rules.check(&[], &[], &Tree::new([]), &mut read, base).err().expect("an error");
         assert!(format!("{err:#}").contains("symlinks"), "{err:#}");
     }

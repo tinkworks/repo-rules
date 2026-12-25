@@ -13,6 +13,6 @@ mod sites;
 mod tokens;
 mod tree;
 
-pub use rules::{Base, Checked, Problem, Read, Rules, Scope};
+pub use rules::{Base, Change, Changes, Checked, Count, Problem, Read, Rules, Scope};
 pub use sites::{Answer, Cache, Fetch, Method, Request, Response, Sites, Visited};
 pub use tree::{Entry, Found, Tree};

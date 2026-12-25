@@ -3,15 +3,16 @@
 mod net;
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::thread::{self, ScopedJoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 
-use repo_rules::{Base, Entry, Found, Problem, Rules, Scope, Sites, Tree};
+use repo_rules::{Base, Change, Entry, Found, Problem, Rules, Scope, Sites, Tree};
 
 #[derive(Parser)]
 #[command(name = "repo-rules", version, about, after_help = "Exit codes: 0 clean, 1 a rule is broken, 2 can't check.")]
@@ -33,7 +34,7 @@ enum Cmd {
         /// Check only this rule (repeatable).
         #[arg(long = "rule", value_name = "ID")]
         only: Vec<String>,
-        /// The commit to compare with, for rules about change (`ratchet`). There is no default.
+        /// The commit to compare with, for rules about change (`ratchet`, and `forbid` with `may`). There is no default.
         #[arg(long, value_name = "REV")]
         base: Option<String>,
         /// Also fetch the links to other sites, for `link` rules with `external`. It needs curl and a network.
@@ -41,7 +42,11 @@ enum Cmd {
         external: bool,
     },
     /// List the rules and why each exists.
-    List,
+    List {
+        /// Also count, over the whole repository, the lines each `forbid` with `may = "not-grow"` finds in each file.
+        #[arg(long)]
+        counts: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -59,7 +64,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let rules = Rules::parse(&text).with_context(|| format!("{}", path.display()))?;
     let (only, base_rev, external) = match cli.command {
-        Cmd::List => {
+        Cmd::List { counts: true } => return counts(&cli.root, &rules),
+        Cmd::List { counts: false } => {
             for (id, why) in rules.list() {
                 println!("{id}: {why}");
             }
@@ -81,7 +87,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         (sha.map(joined), joined(place), listed)
     });
     let (sha, place, scope) = (sha.transpose()?, place?, scope?);
-    let (paths, tree, skipped) = tracked(&cli.root, &place, &scope, listed.context("no scope")??)?;
+    let (listed, new) = listed.context("no scope")??;
+    let (paths, tree, skipped) = tracked(&cli.root, &place, &scope, listed)?;
     let mut read = BTreeMap::new();
     let mut at_base = BTreeMap::new();
     let mut read_at_base = |path: &str| {
@@ -91,7 +98,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Ok(at_base[path].clone())
     };
-    let base = base_rev.as_deref().map(|rev| Base { rev, read: &mut read_at_base });
+    let mut changes = |wanted: &dyn Fn(&str) -> bool| changes(&cli.root, sha.as_deref().context("no base")?, &scope, &new, wanted);
+    let base = base_rev.as_deref().map(|rev| Base { rev, read: &mut read_at_base, changes: &mut changes });
     let mut found = rules.check(
         &only,
         &paths,
@@ -145,23 +153,49 @@ fn visit(root: &Path, sites: &Sites) -> anyhow::Result<Vec<Problem>> {
     Ok(visited.problems)
 }
 
+/// Prints the rules, and under each that may not grow the lines it finds in each file, the most first.
+fn counts(root: &Path, rules: &Rules) -> anyhow::Result<ExitCode> {
+    let ids: Vec<String> = rules.counted().map(str::to_owned).collect();
+    ensure!(!ids.is_empty(), "no `forbid` has `may = \"not-grow\"`, so there is nothing to count");
+    let place = Place::of(root)?;
+    let scope = rules.scope(&ids)?;
+    let (paths, tree, _) = tracked(root, &place, &scope, listed(root, &scope)?.0)?;
+    // Read each file once, however many rules count in it.
+    let mut texts: BTreeMap<String, String> = BTreeMap::new();
+    let mut read = |path: &str| {
+        if !texts.contains_key(path) {
+            texts.insert(path.to_owned(), read_real(root, &place, path)?);
+        }
+        Ok(texts[path].clone())
+    };
+    let counts: BTreeMap<_, _> = rules.counts(&paths, &tree, &mut read)?.into_iter().collect();
+    for (id, why) in rules.list() {
+        println!("{id}: {why}");
+        let Some(files) = counts.get(id) else { continue };
+        for (path, n) in files {
+            println!("  {n} {path}");
+        }
+        println!("  {} in {} file(s)", files.iter().map(|(_, n)| n).sum::<usize>(), files.len());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Runs git in `root` and returns what it printed.
 fn git(root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    git_given(root, args, Vec::new())
+}
+
+/// Runs git in `root`, writes `input` to it, and returns what it printed.
+fn git_given(root: &Path, args: &[&str], input: Vec<u8>) -> anyhow::Result<Vec<u8>> {
     // A path that starts with `:` is a path, not a pattern.
-    output(git_in(root, args).env("GIT_LITERAL_PATHSPECS", "1"), args[0])
+    output(git_in(root, args).env("GIT_LITERAL_PATHSPECS", "1"), args[0], input)
 }
 
 /// Whether git ignores `file` and doesn't track it: an error if not.
 fn ignored(root: &Path, file: &str) -> anyhow::Result<()> {
     // `check-ignore` refuses to run with GIT_LITERAL_PATHSPECS. With `./` first, the name is no pattern.
     let args = ["check-ignore", "--quiet", "--", &format!("./{file}")];
-    output(git_in(root, &args).env_remove("GIT_LITERAL_PATHSPECS"), args[0]).map(|_| ())
-}
-
-fn output(command: &mut Command, name: &str) -> anyhow::Result<Vec<u8>> {
-    let out = command.output().context("start git")?;
-    ensure!(out.status.success(), "git {name}: {}", String::from_utf8_lossy(&out.stderr).trim());
-    Ok(out.stdout)
+    output(git_in(root, &args).env_remove("GIT_LITERAL_PATHSPECS"), args[0], Vec::new()).map(|_| ())
 }
 
 fn git_in(root: &Path, args: &[&str]) -> Command {
@@ -178,6 +212,26 @@ fn git_in(root: &Path, args: &[&str]) -> Command {
         .env_remove("GIT_COMMON_DIR")
         .env("GIT_NO_LAZY_FETCH", "1");
     command
+}
+
+/// Starts `command`, which is git's `name`, writes `input` to it, and returns what it printed.
+fn output(command: &mut Command, name: &str, input: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    let mut child = command
+        .stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start git")?;
+    let stdin = child.stdin.take();
+    let (out, wrote) = thread::scope(|threads| {
+        // Git answers while it is still being asked, so writing waits for no answer to be read.
+        let wrote = stdin.map(|mut stdin| threads.spawn(move || stdin.write_all(&input)));
+        (child.wait_with_output(), wrote.map(joined))
+    });
+    let out = out.context("read what git printed")?;
+    ensure!(out.status.success(), "git {name}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    wrote.transpose().with_context(|| format!("write to git {name}"))?;
+    Ok(out.stdout)
 }
 
 /// What a thread returned. If it panicked, so does this one.
@@ -226,6 +280,71 @@ fn show(root: &Path, place: &Place, sha: &str, path: &str) -> anyhow::Result<Opt
     let filter = attr.split(|&b| b == 0).nth(2).context("git check-attr said nothing")?;
     ensure!(matches!(filter, b"unspecified" | b"unset"), "{full} at {sha} goes through a git filter, so it can't be compared");
     Ok(Some(String::from_utf8_lossy(&text?).into_owned()))
+}
+
+/// The `wanted` files that differ from the commit `sha`, with their text there. `new` are the files git doesn't track.
+/// However many there are, git is started three times.
+fn changes(root: &Path, sha: &str, scope: &Scope, new: &[String], wanted: &dyn Fn(&str) -> bool) -> anyhow::Result<Vec<Change>> {
+    // Without renames, a moved file is one deleted and one added. The index may be out of date about a file nobody edited:
+    // then it is here too, and has the same text on both sides.
+    let mut args = vec!["diff-index", "--raw", "-z", "--no-abbrev", "--no-renames", "--relative", "--ignore-submodules=dirty", sha, "--"];
+    if !everywhere(scope) {
+        args.extend(scope.under.iter().map(String::as_str));
+    }
+    let diff = git(root, &args)?;
+    // `:<old mode> <new mode> <old object> <new object> <status>`, then the path. A file git stopped tracking is deleted
+    // there, and still among the new ones if it is on disk.
+    let mut touched: BTreeMap<&str, Option<&str>> = new.iter().filter(|p| wanted(p)).map(|p| (p.as_str(), None)).collect();
+    let mut items = diff.split(|&b| b == 0).filter(|item| !item.is_empty());
+    while let (Some(meta), path) = (items.next(), items.next()) {
+        let meta = std::str::from_utf8(meta).context("git diff-index printed no text")?;
+        let path = std::str::from_utf8(path.context("git diff-index named no file")?).context("a file name isn't UTF-8")?;
+        let [mode, _, oid, _, _] = meta.split(' ').collect::<Vec<_>>()[..] else { bail!("git diff-index printed `{meta}`") };
+        if wanted(path) {
+            // Only a regular file has text of its own: a symlink or a submodule there held none.
+            let was = touched.entry(path).or_default();
+            *was = was.or(mode.starts_with(":100").then_some(oid));
+        }
+    }
+    let old: Vec<(&str, &str)> = touched.iter().filter_map(|(path, oid)| Some((*path, (*oid)?))).collect();
+    let mut texts = blobs(root, sha, &old)?.into_iter();
+    let change = |(path, oid): (&str, Option<&str>)| Change { path: path.to_owned(), was: oid.and_then(|_| texts.next()) };
+    Ok(touched.into_iter().map(change).collect())
+}
+
+/// The text of each of the `files`, a path and its object in the commit `sha`, in their order.
+fn blobs(root: &Path, sha: &str, files: &[(&str, &str)]) -> anyhow::Result<Vec<String>> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = |of: fn(&(&str, &str)) -> String| files.iter().map(of).collect::<String>().into_bytes();
+    let (attrs, out) = thread::scope(|threads| {
+        let args = ["check-attr", "-z", "--stdin", "--source", sha, "filter"];
+        let attrs = threads.spawn(move || git_given(root, &args, list(|(path, _)| format!("{path}\0"))));
+        let out = git_given(root, &["cat-file", "--batch"], list(|(_, oid)| format!("{oid}\n")));
+        (joined(attrs), out)
+    });
+    // `<path> filter <value>` for each. What a filter such as LFS made of the file is not its text.
+    let attrs = attrs?;
+    let values: Vec<&[u8]> = attrs.split(|&b| b == 0).skip(2).step_by(3).collect();
+    ensure!(values.len() == files.len(), "git check-attr didn't answer for every file");
+    for ((path, _), value) in files.iter().zip(values) {
+        ensure!(matches!(value, b"unspecified" | b"unset"), "{path} at {sha} goes through a git filter, so it can't be compared");
+    }
+    // `<object> blob <size>\n<text>\n` for each, or `<object> missing\n`.
+    let out = out?;
+    let mut rest = out.as_slice();
+    let mut texts = Vec::with_capacity(files.len());
+    for (path, _) in files {
+        let end = rest.iter().position(|&b| b == b'\n').with_context(|| format!("git cat-file said nothing of {path}"))?;
+        let head = String::from_utf8_lossy(&rest[..end]);
+        let size = head.split_once(" blob ").and_then(|(_, size)| size.parse::<usize>().ok());
+        let size = size.with_context(|| format!("read {path} at {sha}: git cat-file printed `{head}`"))?;
+        let text = rest[end + 1..].get(..size).with_context(|| format!("git cat-file cut {path} short"))?;
+        texts.push(String::from_utf8_lossy(text).into_owned());
+        rest = rest.get(end + size + 2..).with_context(|| format!("git cat-file cut {path} short"))?;
+    }
+    Ok(texts)
 }
 
 /// Where the repository's top is, and the way down from it to the root, for reading what a symlink leads to above the root.
@@ -279,10 +398,13 @@ fn writes_symlinks(root: &Path) -> anyhow::Result<bool> {
     Ok(String::from_utf8_lossy(&out).trim() != "false")
 }
 
+/// The files git lists, and the names of those it doesn't track.
+type Listing = (Vec<(String, Entry)>, Vec<String>);
+
 /// What git lists under the `pathspecs` (everywhere if none): tracked files, and new ones it doesn't ignore. The two are
 /// asked for apart, so that no name can pass for a line of the other's listing. The disk says what each is. A tracked file
-/// that was deleted is gone, and so is a folder.
-fn listing(root: &Path, pathspecs: &[&str]) -> anyhow::Result<Vec<(String, Entry)>> {
+/// that was deleted is gone, and so is a folder. The new ones are named again as the second part.
+fn listing(root: &Path, pathspecs: &[&str]) -> anyhow::Result<Listing> {
     let ask = |kind: &[&'static str]| {
         let mut args = vec!["ls-files", "-z"];
         args.extend(kind);
@@ -307,7 +429,7 @@ fn listing(root: &Path, pathspecs: &[&str]) -> anyhow::Result<Vec<(String, Entry
     for name in new.split(|&b| b == 0).filter(|name| !name.is_empty()) {
         items.entry(std::str::from_utf8(name).context("a file name isn't UTF-8")?).or_insert(None);
     }
-    let mut found = Vec::new();
+    let (mut found, mut untracked) = (Vec::new(), Vec::new());
     for (name, staged) in items {
         let Ok(meta) = root.join(name).symlink_metadata() else { continue };
         let entry = if staged.is_some_and(|(mode, _)| mode == "160000") {
@@ -331,15 +453,18 @@ fn listing(root: &Path, pathspecs: &[&str]) -> anyhow::Result<Vec<(String, Entry
         } else {
             continue;
         };
+        if staged.is_none() {
+            untracked.push(name.to_owned());
+        }
         found.push((name.to_owned(), entry));
     }
-    Ok(found)
+    Ok((found, untracked))
 }
 
 /// What git lists where the scope looks: nothing if it names no files.
-fn listed(root: &Path, scope: &Scope) -> anyhow::Result<Vec<(String, Entry)>> {
+fn listed(root: &Path, scope: &Scope) -> anyhow::Result<Listing> {
     if scope.under.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Listing::default());
     }
     let mut pathspecs: Vec<&str> = Vec::new();
     // Looking for new files walks every folder git is asked about, so ask only about those the rules name.
@@ -370,7 +495,7 @@ fn tracked(
     // With no files in scope, a rule may still read one by name: the tree asks git about it.
     let ask = |root: &Path| {
         let root = root.to_path_buf();
-        move |path: &str| listing(&root, &[path])
+        move |path: &str| Ok(listing(&root, &[path])?.0)
     };
     if scope.under.is_empty() {
         return Ok((Vec::new(), Tree::new([]).within(&prefix).asking(ask(root)), Vec::new()));

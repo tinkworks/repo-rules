@@ -1,6 +1,6 @@
 # repo-rules
 
-Checks a repository's written rules without compiling anything: text that must not appear, values that must
+Checks a repository's written rules without compiling anything: text that must not appear or not spread, values that must
 match across files, numbers that may only move one way, relative links that must resolve, files every folder of a
 kind must have, files a document must name, and the crates allowed to use `unsafe`.
 
@@ -26,9 +26,10 @@ Elsewhere, build it with `cargo install --locked --git https://github.com/tinkwo
 ```bash
 repo-rules check                 # every rule
 repo-rules check --rule sleep    # one rule
-repo-rules check --base <rev>    # also compare with a commit, for `ratchet` rules
+repo-rules check --base <rev>    # also compare with a commit, for `ratchet` and `may = "not-grow"`
 repo-rules check --external      # also fetch links to other sites, for `link` rules with `external`
 repo-rules list                  # the rules, and why each exists
+repo-rules list --counts         # also how much is left of what may not grow, file by file
 ```
 
 Rules live in `repo-rules.toml`:
@@ -62,6 +63,13 @@ files = ["**/*.rs", "**/Cargo.toml"]
 pattern = '\bunsafe\s*\{|\bunsafe_code\b'
 allow = [{ files = "crates/edge/**", why = "mmap and a signal mask" }]
 boundary = { lints = ["rust::unsafe_op_in_unsafe_fn", "clippy::undocumented_unsafe_blocks"] }
+
+[[forbid]]
+id = "unwrap"
+why = "use expect or ?"
+files = ["src/**/*.rs"]
+pattern = '\.unwrap\(\)'
+may = "not-grow"                            # old ones may stay, a change may not add one
 
 [[link]]
 id = "links"
@@ -143,6 +151,21 @@ must exist, the crate's Rust files must match `pattern` (an `unsafe_code` opt-ou
 Such a rule must read `**/*.rs` and `**/Cargo.toml`, and its pattern must match `unsafe_code`, so a crate can't opt in
 unseen. It can't use `tokens`, as it reads Cargo.toml. An entry a crate no longer needs is a problem, like any other
 exception.
+
+With `may = "not-grow"`, a `forbid` lets old sites stay and fails only when a change adds one. It needs `--base`, as a
+`ratchet` does, and counts the lines it finds in the files that differ from the base, there and now, new files git
+doesn't track yet among them. It is broken when their sum rose: it prints every site in each file whose own count rose,
+old ones too, as it can't tell which is new, then both sums. No number is stored, so there is none to update, and a
+site that reached the base some other way fails nobody else's change.
+
+- A site may move between the files a change touches. A deleted file counts at the base, and a renamed one there under
+  its old path, if `files` matches that and `allow` doesn't: what comes from outside the rule is new to it.
+- When none of the files it counts in changed, the rule holds and a note says that nothing was compared.
+- `unless`, `tokens` and `allow` work as without it; the files `allow` names are read each time, to tell when an entry
+  is no longer needed. `boundary` can't be used with it.
+- A symlink is not counted, with a note when the change touches it: its text is another file's.
+- `repo-rules list --counts` reads the whole repository and prints each such rule's sites per file, the most first. At
+  0, delete `may`: then the rule forbids every site.
 
 A `link` reads the Markdown files it names and checks every relative link and image written in Markdown, and with
 `html = true` those in HTML: the file or directory exists, and a `#anchor` on a Markdown file is one of its headings
@@ -325,12 +348,12 @@ It fetches any address the files name, one inside your network too. [docs/lychee
 | Code | Meaning |
 | --- | --- |
 | 0 | Every rule holds (a note on stderr says which rules had nothing to compare or excuse) |
-| 1 | A rule is broken, an exception is out of date, a value isn't among those it must be in, a number moved the wrong way, a folder lacks a required file, a document doesn't name a file or names one that is gone, or a boundary crate misses a lint |
-| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` without `--base`, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, `--external` with no rule that has `external` or without a working `curl`, an `external` with no link to check or a cache git doesn't ignore, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
+| 1 | A rule is broken, an exception is out of date, a value isn't among those it must be in, a number moved the wrong way, a change added what may not grow, a folder lacks a required file, a document doesn't name a file or names one that is gone, or a boundary crate misses a lint |
+| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` or a `may = "not-grow"` without `--base`, `list --counts` with no rule to count for, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, `--external` with no rule that has `external` or without a working `curl`, an `external` with no link to check or a cache git doesn't ignore, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
 
 ## Limits
 
-- A `ratchet` can't compare a file that went through a git filter at the base, such as Git LFS: that is exit 2. It
+- A `ratchet` or a `may = "not-grow"` can't compare a file that went through a git filter at the base, such as Git LFS: that is exit 2. It
   needs git 2.40 or newer.
 - Without `tokens`, it reads text, not Rust: a match in a comment or a string counts.
 - For rules about the shape of code, use [ast-grep](https://ast-grep.github.io).
