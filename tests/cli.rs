@@ -718,6 +718,16 @@ fn the_rules_tried_outside_tinkworks_still_parse_and_are_on_the_page() {
 }
 
 #[test]
+fn an_action_of_the_same_repository_needs_no_pin() {
+    let rules = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("repo-rules.toml")).expect("read");
+    let workflow = "jobs:\n  a:\n    uses: $/.github/workflows/b.yml\n  b:\n    steps:\n      - uses: $/.github/actions/x\n\
+        \x20     - uses: \"$/.github/actions/x\"\n      - uses: ./.github/actions/x\n      - uses: a/tag@v1\n      - uses: $a/tag@v1\n";
+    let root = repo("same-repository-actions", &[("repo-rules.toml", &*rules), (".github/workflows/a.yml", workflow)]);
+    let found = [9, 10].map(|line| format!(".github/workflows/a.yml:{line}: [pinned-actions] pin actions to a full commit SHA\n"));
+    assert_eq!(repo_rules(&root, &["check", "--rule", "pinned-actions"]), (Some(1), found.concat()));
+}
+
+#[test]
 fn license_is_one_choice_everywhere() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
