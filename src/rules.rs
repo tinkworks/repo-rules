@@ -509,12 +509,15 @@ impl Forbid {
             let mut lines = Vec::new();
             match self.tokens {
                 None => {
-                    // Line 1 also as it is in the file: a rule may forbid the byte-order mark itself.
-                    let marked = text.starts_with(BOM).then(|| text.lines().next()).flatten();
-                    let matches = |p: &Regex, n: usize, line: &str| p.is_match(line) || (n == 1 && marked.is_some_and(|m| p.is_match(m)));
-                    for (n, line) in lines_of(&text).filter(|(n, line)| matches(&pattern, *n, line)) {
+                    for (n, raw) in (1..).zip(text.lines()) {
+                        let line = if n == 1 { raw.strip_prefix(BOM).unwrap_or(raw) } else { raw };
+                        // Line 1 also as it is in the file: a rule may forbid the byte-order mark itself.
+                        let matches = |p: &Regex| p.is_match(line) || (line.len() < raw.len() && p.is_match(raw));
+                        if !matches(&pattern) {
+                            continue;
+                        }
                         found = true;
-                        if !unless.as_ref().is_some_and(|u| matches(u, n, line)) {
+                        if !unless.as_ref().is_some_and(matches) {
                             lines.push(n);
                         }
                     }
@@ -1188,6 +1191,8 @@ mod tests {
         let mark = bad.replace("^BAD", "^\\x{FEFF}");
         assert_eq!(check(&mark, &marked).unwrap(), ["f:1: [bad] no"]);
         assert_eq!(check(&mark, &[("f", "BAD\nBAD")]).unwrap(), [""; 0]);
+        // Also when the file holds nothing else.
+        assert_eq!(check(&mark, &[("f", "\u{feff}")]).unwrap(), ["f:1: [bad] no"]);
 
         let agree =
             "[[agree]]\nid = 'v'\nwhy = 'one version'\nat = [{ file = 'a', pattern = '^v(.+)' }, { file = 'b', pattern = '^v(.+)' }]\n";
