@@ -1,5 +1,7 @@
 //! Runs the built binary on throwaway git repositories, and on this one.
 
+mod external;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -77,6 +79,29 @@ fn naming_a_folder_finds_what_looking_everywhere_finds() {
     for ignored in ["gen/**/*.rs", "gen/out/a.rs", "src/old/b.tmp.rs"] {
         assert_eq!(check(ignored), (Some(2), String::new()), "{ignored} is ignored, so the rule has no file");
     }
+}
+
+#[test]
+fn a_folder_left_out_is_not_read_and_a_typo_is_a_note() {
+    let rules = |files: &str| RULES.replace("['**/*.rs']", files);
+    let files = [("repo-rules.toml", ""), ("src/a.rs", "// TODO\n"), ("src/gen/b.rs", "// TODO\n")];
+    let root = repo("left-out", &files);
+    commit(&root);
+    let check = |files: &str| {
+        std::fs::write(root.join("repo-rules.toml"), rules(files)).expect("write");
+        repo_rules_err(&root, &["check"])
+    };
+    let a = "src/a.rs:1: [todo] file an issue\n";
+    let quiet = "repo-rules: 1 rule(s), 1 problem(s)\n";
+    for text in ["// TODO\n", ""] {
+        std::fs::write(root.join("src/gen/b.rs"), text).expect("write");
+        assert_eq!(check("['src/**/*.rs', '!src/gen/**']"), (Some(1), a.into(), quiet.into()), "{text:?}");
+    }
+    let (code, out, err) = check("['src/**/*.rs', '!src/none/**']");
+    assert_eq!((code, out.as_str()), (Some(1), a));
+    assert!(err.contains("note: [todo] `!src/none/**` leaves out nothing"), "{err}");
+    assert_eq!(check("['src/**/*.rs', '!src/**']").0, Some(2), "nothing is left to check");
+    assert_eq!(check("['!src/gen/**']").0, Some(2));
 }
 
 #[test]

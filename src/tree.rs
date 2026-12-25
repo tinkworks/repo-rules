@@ -168,6 +168,13 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// Gives `see` every path listed so far.
+    pub(crate) fn each(&self, mut see: impl FnMut(&str)) {
+        for path in self.0.borrow().entries.keys() {
+            see(path.text());
+        }
+    }
+
     /// Whether git lists a symlink at `path`.
     pub(crate) fn is_symlink(&self, path: &str) -> anyhow::Result<bool> {
         Ok(matches!(self.at(path)?, At::Entry(Entry::Symlink(_))))
