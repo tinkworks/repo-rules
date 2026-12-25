@@ -246,3 +246,17 @@ fn an_anchor_is_looked_for_on_its_page() {
     let (code, out, _) = check("external-anchor", &site, "anchors = true", &["/page#here", "/moved#gone", "/a.pdf#page=2"]);
     assert_eq!((code, out.as_str()), (Some(1), "a.md:2: [web] /moved#gone: no anchor #gone\n"));
 }
+
+#[cfg(unix)]
+#[test]
+fn without_curl_nothing_was_checked() {
+    let root = repo("external-no-curl", &[("repo-rules.toml", &rules("")), ("a.md", "https://example.com\n"), ("bin/x", "")]);
+    let path = std::env::var_os("PATH").expect("a PATH");
+    let git = std::env::split_paths(&path).map(|dir| dir.join("git")).find(|git| git.is_file()).expect("git");
+    std::os::unix::fs::symlink(git, root.join("bin/git")).expect("symlink");
+    std::fs::write(root.join(".gitignore"), "/bin/\n").expect("write");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_repo-rules"));
+    let out = command.arg("-C").arg(&root).args(["check", "--external"]).env("PATH", root.join("bin")).output().expect("run repo-rules");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(2) && err.contains("start curl"), "{err}");
+}

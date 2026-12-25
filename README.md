@@ -27,6 +27,7 @@ Elsewhere, build it with `cargo install --locked --git https://github.com/tinkwo
 repo-rules check                 # every rule
 repo-rules check --rule sleep    # one rule
 repo-rules check --base <rev>    # also compare with a commit, for `ratchet` rules
+repo-rules check --external      # also fetch links to other sites, for `link` rules with `external`
 repo-rules list                  # the rules, and why each exists
 ```
 
@@ -143,8 +144,8 @@ Such a rule must read `**/*.rs` and `**/Cargo.toml`, and its pattern must match 
 unseen. It can't use `tokens`, as it reads Cargo.toml. An entry a crate no longer needs is a problem, like any other
 exception.
 
-A `link` reads the Markdown files it names and checks every relative link and image written in Markdown, not those in
-HTML (`<a href>`, `<img src>`): the file or directory exists, and a `#anchor` on a Markdown file is one of its headings
+A `link` reads the Markdown files it names and checks every relative link and image written in Markdown, and with
+`html = true` those in HTML: the file or directory exists, and a `#anchor` on a Markdown file is one of its headings
 or the `id` of an HTML element in it (or an `<a name="...">`). Markdown is read with a CommonMark parser
 (pulldown-cmark) and GFM's tables and footnotes, as GitHub renders it: a link may wrap over lines, hold an image, nest
 brackets or be written `<in angle brackets>`, and nothing in code, an HTML comment, an escaped `\[` or a footnote is a
@@ -153,12 +154,15 @@ rendered text: lowercase, with markup and inline HTML tags dropped but the text 
 number, every character but letters, marks, digits, joiners, `_`, `-` and spaces dropped (punctuation and emoji), each
 space a `-`, and `-1`, `-2` for a repeated one. An HTML heading (`<h2>`) has one too, its indentation included. A query
 is for the server: `guide.md?plain=1` is `guide.md`, and there `#L10` and `#L10-L20` are lines the file must have.
-Links to other sites aren't fetched. A changelog fragment (`changelog.d/*.md`, but its `README.md`) is read from the
+Links to other sites aren't fetched, unless [asked](#links-to-other-sites). A changelog fragment (`changelog.d/*.md`, but its `README.md`) is read from the
 root, where release folds it into `CHANGELOG.md`.
 
 With `heading_ids = true`, a heading written `## Title {#id}`, as mdBook has it, is `#id` and its text makes no anchor.
 A `{.class}` or `{key=value}` there leaves the heading's text too. GitHub renders none of these, so it is off by default,
 and then they are part of the text.
+
+With `html = true`, the `href` of an `<a>` or `<area>` and the `src` of any tag (`<img>`, `<script>`, `<iframe>`) count too,
+in Markdown and in the `.html` and `.htm` files that `files` matches. Anchors on an HTML file of the repository are not checked.
 
 An `allow` entry of a `link` leaves out the files it matches, such as a site's pages, whose `/logo.svg` and `@/page.md`
 only its generator resolves. It is a problem once none of them has a broken link.
@@ -251,13 +255,78 @@ more. Numbers may be written as integers or floats.
 A rule can't go quietly out of date. An `allow` entry nothing needs any more is a problem, and a rule whose files or
 values are gone is an error. If nothing matches the `pattern` of a rule with `unless`, the rule holds and a note says so.
 
+## Links to other sites
+
+A `link` rule with `external` also checks links to other sites, but only when the command says `--external`. Without it
+nothing is fetched, and a note on stderr says how many links were left. Keep it so on pull requests, where a check of the
+network fails for reasons outside the change, and run `repo-rules check --external --rule links` on a schedule.
+
+```toml
+[[link]]
+id = "links"
+why = "a link goes nowhere"
+files = ["**/*.md"]
+html = true
+
+[link.external]                             # every setting has a default, shown here unless it says otherwise
+accept = ["200..=299"]                      # status codes that are good: `403` or a range
+method = "get"                              # or "head", with a "get" when the answer to that is not accepted
+timeout = 20                                # seconds for one request
+max_redirects = 5
+max_retries = 3                             # after 408, 429, 5xx, and no answer
+retry_wait = 1                              # seconds, doubled each time, at most 60
+user_agent = "repo-rules/<version>"
+max_concurrency = 16                        # requests at once, in all...
+host_concurrency = 4                        # ...and to one host
+anchors = false                             # also check that the page has the `#anchor`
+code = false                                # also check URLs in code
+# None of these by default:
+cache = { file = ".cache/links", max_age = "1d" }
+include = ['^https://example\.com/docs/']
+exclude = [{ url = '^https?://localhost', why = "an example" }]
+exclude_path = [{ files = "docs/old/**", why = "kept as it was" }]
+```
+
+It fetches with `curl`, which must be on the `PATH`: it is on GitHub's runners and on macOS, and it uses the system's
+certificates and proxy settings (but no `.curlrc`). Each page is fetched once, however many links lead to it, and no more
+of it than is needed: only the headers, unless there is an anchor to look for.
+
+- **Which links.** The rule's Markdown links, and also `<https://...>`, a URL written as text (GitHub makes that a link)
+  and, with `html`, those in HTML. `//host/x` is read as `https`. `tel:`, `data:` and the like are not checked, nor is `www.x.com`
+  without a scheme. A `files` that gives `external` no link to check is an error.
+- **`mailto:` and `file:`** need no network, so they are checked without `--external` too: a `mailto:` must hold a mail address
+  (or a list), and a `file:` link is always a problem, as it leads somewhere only on the machine it was written on.
+- **`include` and `exclude`** are patterns for the URL as the file has it, not percent-encoded. An `include` wins over an
+  `exclude`; with an `include` and no `exclude`, only what it matches is checked. `exclude_path` leaves out files. An
+  exception that excuses no link is a problem, with or without `--external`. The rule's `allow` excuses relative links only.
+- **Retries.** With an answer that isn't accepted, a `Retry-After` in seconds holds back every request to that host. One of more than 60 seconds is not
+  waited for.
+- **Anchors.** An `id`, an `<a name>` or GitHub's `user-content-` form of it in the page's HTML. For a file on github.com
+  (`/blob/`), the file itself is read: the headings of Markdown, and the lines `#L10-L20` of any file. An anchor a script makes
+  isn't found: `exclude` such a page. Not checked: `#top`, `#:~:text=`, and an anchor on what isn't HTML or on an answer
+  that isn't 2xx.
+- **The cache** keeps good answers (2xx), and a broken link is asked for each time. Git must ignore the file, or else a pull request
+  could bring one that says a link is good: that is an error. In CI, keep it with `actions/cache`.
+
+A broken link is a line on stdout like any other problem, with the status or curl's reason:
+
+```console
+$ repo-rules check --external
+docs/guide.md:12: [links] https://example.com/old: 404 Not Found (redirected to https://example.com/gone)
+docs/guide.md:40: [links] https://down.example.com/: 503 Service Unavailable, 4 times
+repo-rules: [links] 97 page(s) fetched, 0 known from the cache
+repo-rules: 1 rule(s), 2 problem(s)
+```
+
+It fetches any address the files name, one inside your network too. [docs/lychee.md](docs/lychee.md) compares it with lychee.
+
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | 0 | Every rule holds (a note on stderr says which rules had nothing to compare or excuse) |
 | 1 | A rule is broken, an exception is out of date, a value isn't among those it must be in, a number moved the wrong way, a folder lacks a required file, a document doesn't name a file or names one that is gone, or a boundary crate misses a lint |
-| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` without `--base`, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
+| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` without `--base`, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, `--external` with no rule that has `external` or without a working `curl`, an `external` with no link to check or a cache git doesn't ignore, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
 
 ## Limits
 

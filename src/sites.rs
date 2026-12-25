@@ -629,7 +629,10 @@ impl Sites {
                     match answer {
                         Err(e) => held.fatal = Some(e),
                         Ok(answer) => {
-                            if let Answer::Response(Response { retry_after: Some(wait @ 1..=LONGEST_WAIT), .. }) = &answer {
+                            // An accepted 429 is good enough: waiting would only make the check long.
+                            if let Answer::Response(Response { retry_after: Some(wait @ 1..=LONGEST_WAIT), status, .. }) = &answer
+                                && !self.external.accepts(*status)
+                            {
                                 held.quiet.insert(host, Instant::now() + Duration::from_secs(*wait));
                             }
                             drop(held);
