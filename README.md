@@ -69,6 +69,7 @@ why = "use expect or ?"
 files = ["src/**/*.rs"]
 pattern = '\.unwrap\(\)'
 may = "not-grow"                            # old ones may stay, a change may not add one
+skip = ["comments", "tests"]                # leave out comments and `#[cfg(test)]` items
 
 [[link]]
 id = "links"
@@ -144,6 +145,17 @@ start and end of the file, and `unless` is an error, as there are no lines to ex
 comments, strings and character literals, and a string or comment that doesn't end is exit 2. Paths are folded by
 their text, so `concat!` and symlinks are not followed. A string literal that spans lines keeps its newline.
 
+With `skip`, a `forbid` leaves out parts of a Rust file and still matches a line at a time, at the file's own line
+numbers. `"comments"` reads a comment, a doc comment too, as spaces, or as nothing at the end of a line; `unless` doesn't
+see it either. `"tests"` does the same to each item under `#[cfg(test)]` (a module, a function, an `impl`, a `use`), from
+its first attribute to its closing brace or `;`. What comes after it is checked.
+
+- `"tests"` reads `#[cfg(test)]` literally: not `#[cfg(any(test, ...))]`, not `#![cfg(test)]`, and not a `mod tests;`'s
+  own file, which `files` or `allow` can leave out. On what is not an item, such as a field or a statement, it leaves
+  nothing out.
+- With `tokens`, only `"tests"` can be used, as there are no comments. `boundary` can't be used with `skip`.
+- A file that is not `.rs`, or has a string or comment that doesn't end, is exit 2.
+
 With `boundary`, each `allow` entry of a `forbid` is one crate, written `<crate directory>/**`: the manifest there
 must exist, the crate's Rust files must match `pattern` (an `unsafe_code` opt-out alone doesn't count), and
 `[lints.<tool>]` in the manifest must set each lint to `deny` or `forbid`, at a priority a lint group can't override.
@@ -160,7 +172,7 @@ site that reached the base some other way fails nobody else's change.
 - A site may move between the files a change touches. A deleted file counts at the base, and a renamed one there under
   its old path, if `files` matches that and `allow` doesn't: what comes from outside the rule is new to it.
 - When none of the files it counts in changed, the rule holds and a note says that nothing was compared.
-- `unless`, `tokens` and `allow` work as without it; the files `allow` names are read each time, to tell when an entry
+- `unless`, `tokens`, `skip` and `allow` work as without it; the files `allow` names are read each time, to tell when an entry
   is no longer needed. `boundary` can't be used with it.
 - A symlink is not counted, with a note when the change touches it: its text is another file's.
 - `repo-rules list --counts` reads the whole repository and prints each such rule's sites per file, the most first. At
@@ -280,13 +292,13 @@ values are gone is an error. If nothing matches the `pattern` of a rule with `un
 | --- | --- |
 | 0 | Every rule holds (a note on stderr says which rules had nothing to compare or excuse) |
 | 1 | A rule is broken, an exception is out of date, a value isn't among those it must be in, a number moved the wrong way, a change added what may not grow, a folder lacks a required file, a document doesn't name a file or names one that is gone, or a boundary crate misses a lint |
-| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` or a `may = "not-grow"` without `--base`, `list --counts` with no rule to count for, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
+| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` or a `may = "not-grow"` without `--base`, `list --counts` with no rule to count for, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens` or `skip` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
 
 ## Limits
 
 - A `ratchet` or a `may = "not-grow"` can't compare a file that went through a git filter at the base, such as Git LFS: that is exit 2. It
   needs git 2.40 or newer.
-- Without `tokens`, it reads text, not Rust: a match in a comment or a string counts.
+- Without `tokens` or `skip`, it reads text, not Rust: a match in a comment counts. One in a string always does.
 - For rules about the shape of code, use [ast-grep](https://ast-grep.github.io).
 
 ## License
