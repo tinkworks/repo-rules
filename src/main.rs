@@ -1,14 +1,17 @@
 //! Checks a repository's written rules without compiling anything.
 
+mod net;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::thread::{self, ScopedJoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 
-use repo_rules::{Base, Entry, Found, Rules, Scope, Tree};
+use repo_rules::{Base, Entry, Found, Problem, Rules, Scope, Sites, Tree};
 
 #[derive(Parser)]
 #[command(name = "repo-rules", version, about, after_help = "Exit codes: 0 clean, 1 a rule is broken, 2 can't check.")]
@@ -33,6 +36,9 @@ enum Cmd {
         /// The commit to compare with, for rules about change (`ratchet`). There is no default.
         #[arg(long, value_name = "REV")]
         base: Option<String>,
+        /// Also fetch the links to other sites, for `link` rules with `external`. It needs curl and a network.
+        #[arg(long)]
+        external: bool,
     },
     /// List the rules and why each exists.
     List,
@@ -52,14 +58,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let path = cli.root.join(&cli.rules);
     let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let rules = Rules::parse(&text).with_context(|| format!("{}", path.display()))?;
-    let (only, base_rev) = match cli.command {
+    let (only, base_rev, external) = match cli.command {
         Cmd::List => {
             for (id, why) in rules.list() {
                 println!("{id}: {why}");
             }
             return Ok(ExitCode::SUCCESS);
         }
-        Cmd::Check { only, base } => (only, base),
+        Cmd::Check { only, base, external } => (only, base, external),
     };
     let known = rules.list().count();
     if let Some(id) = only.iter().find(|id| !rules.list().any(|(known, _)| known == id.as_str())) {
@@ -86,7 +92,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Ok(at_base[path].clone())
     };
     let base = base_rev.as_deref().map(|rev| Base { rev, read: &mut read_at_base });
-    let found = rules.check(
+    let mut found = rules.check(
         &only,
         &paths,
         &tree,
@@ -99,6 +105,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         },
         base,
     )?;
+    ensure!(!external || !found.sites.is_empty(), "`--external`: no rule that was checked has `external`");
+    for sites in &found.sites {
+        if external {
+            found.problems.extend(visit(&cli.root, sites).with_context(|| format!("rule `{}`", sites.id()))?);
+        } else {
+            found.notes.push(format!("[{}] {} link(s) to other sites were not fetched: `--external` does", sites.id(), sites.count()));
+        }
+    }
     for p in &found.problems {
         println!("{p}");
     }
@@ -113,11 +127,48 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     Ok(if found.problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
+/// Fetches the links of a rule to other sites, and says which are broken.
+fn visit(root: &Path, sites: &Sites) -> anyhow::Result<Vec<Problem>> {
+    let file = sites.cache_file().map(|file| {
+        // A cache in a commit could say that any link is good. Git also refuses a path that leads through a symlink.
+        ignored(root, file).with_context(|| format!("the cache `{file}` must be a file that git ignores: add it to .gitignore"))?;
+        Ok::<_, anyhow::Error>(root.join(file))
+    });
+    let file = file.transpose()?;
+    let mut cache = file.as_deref().map(net::load).transpose()?.unwrap_or_default();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).context("the clock is before 1970")?.as_secs();
+    let visited = sites.visit(&net::fetch, &mut cache, now)?;
+    if let Some(file) = &file {
+        net::save(file, &mut cache)?;
+    }
+    eprintln!("repo-rules: [{}] {} page(s) fetched, {} known from the cache", sites.id(), visited.fetched, visited.cached);
+    Ok(visited.problems)
+}
+
 /// Runs git in `root` and returns what it printed.
 fn git(root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    // A path that starts with `:` is a path, not a pattern.
+    output(git_in(root, args).env("GIT_LITERAL_PATHSPECS", "1"), args[0])
+}
+
+/// Whether git ignores `file` and doesn't track it: an error if not.
+fn ignored(root: &Path, file: &str) -> anyhow::Result<()> {
+    // `check-ignore` refuses to run with GIT_LITERAL_PATHSPECS. With `./` first, the name is no pattern.
+    let args = ["check-ignore", "--quiet", "--", &format!("./{file}")];
+    output(git_in(root, &args).env_remove("GIT_LITERAL_PATHSPECS"), args[0]).map(|_| ())
+}
+
+fn output(command: &mut Command, name: &str) -> anyhow::Result<Vec<u8>> {
+    let out = command.output().context("start git")?;
+    ensure!(out.status.success(), "git {name}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(out.stdout)
+}
+
+fn git_in(root: &Path, args: &[&str]) -> Command {
     // `-C` alone says which repository. A git hook exports GIT_DIR and friends, which would override it and
     // read another repository's files. GIT_NO_LAZY_FETCH keeps a partial clone from fetching: the tool never does.
-    let out = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         .args(args)
@@ -125,13 +176,8 @@ fn git(root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        // A path that starts with `:` is a path, not a pattern.
-        .env("GIT_LITERAL_PATHSPECS", "1")
-        .output()
-        .context("start git")?;
-    ensure!(out.status.success(), "git {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
-    Ok(out.stdout)
+        .env("GIT_NO_LAZY_FETCH", "1");
+    command
 }
 
 /// What a thread returned. If it panicked, so does this one.

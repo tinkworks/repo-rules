@@ -8,6 +8,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::links;
+use crate::sites::{External, Sites};
 use crate::tokens::Tokens;
 use crate::tree::{Found, Tree};
 
@@ -65,6 +66,11 @@ struct Link {
     /// Take mdBook's `## Title {#id}` as the heading's anchor `#id`. GitHub doesn't render it, so it is off by default.
     #[serde(default)]
     heading_ids: bool,
+    /// Also check links in HTML, in Markdown or in an HTML file.
+    #[serde(default)]
+    html: bool,
+    /// Also check links to other sites.
+    external: Option<External>,
     /// Files whose links something else resolves, such as a site generator with roots of its own.
     #[serde(default)]
     allow: Vec<Allow>,
@@ -77,11 +83,11 @@ enum Lexer {
     Rust,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
-struct Allow {
-    files: String,
-    why: String,
+pub(crate) struct Allow {
+    pub(crate) files: String,
+    pub(crate) why: String,
 }
 
 /// One value written in several places that must be the same in all of them, or values in one place that must each
@@ -246,6 +252,10 @@ pub struct Problem {
 }
 
 impl Problem {
+    pub(crate) fn new(at: String, id: &str, message: String) -> Self {
+        Self { at, id: id.to_owned(), message }
+    }
+
     /// `path:line`, or the rules file's entry that is out of date.
     pub fn at(&self) -> &str {
         &self.at
@@ -318,6 +328,8 @@ pub struct Checked {
     pub problems: Vec<Problem>,
     /// What was not compared.
     pub notes: Vec<String>,
+    /// The links to other sites, of each rule that checks them. They were not visited: that takes a network.
+    pub sites: Vec<Sites>,
 }
 
 /// The base, or the error every rule that compares with it gives when there is none.
@@ -347,6 +359,9 @@ impl Rules {
         }
         for r in &rules.forbid {
             r.boundary_config().with_context(|| format!("rule `{}`", r.id))?;
+        }
+        for r in &rules.link {
+            r.external.as_ref().map_or(Ok(()), External::config).with_context(|| format!("rule `{}`", r.id))?;
         }
         for a in &rules.agree {
             ensure!(!a.at.is_empty(), "{}: needs a place to look in", a.id);
@@ -652,9 +667,14 @@ impl Link {
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
         let mut used = vec![false; self.allow.len()];
         let mut looked = false;
+        let mut external = self.external.as_ref().map(|e| Ok::<_, anyhow::Error>((e, e.picker()?))).transpose()?;
         for path in paths.iter().filter(|p| files.is_match(p)) {
             looked = true;
-            let broken = links::broken(path, &read(path)?, tree, read, self.heading_ids)?;
+            let text = read(path)?;
+            if let Some((external, picker)) = &mut external {
+                picker.file(&self.id, path, links::external(path, &text, self.html, external.code), &mut out.problems);
+            }
+            let broken = links::broken(path, &text, tree, read, self.heading_ids, self.html)?;
             if !broken.is_empty() && excused(&allow, path, &mut used) {
                 continue;
             }
@@ -673,6 +693,9 @@ impl Link {
                 id: self.id.clone(),
                 message: format!("no link there is broken any more; delete it ({})", a.why),
             });
+        }
+        if let Some((_, picker)) = external {
+            out.sites.push(picker.finish(&self.id, &mut out.problems)?);
         }
         Ok(())
     }
@@ -1046,7 +1069,7 @@ impl Mention {
 }
 
 /// Whether an `allow` entry excuses the file, marking the entries that do.
-fn excused(allow: &GlobSet, file: &str, used: &mut [bool]) -> bool {
+pub(crate) fn excused(allow: &GlobSet, file: &str, used: &mut [bool]) -> bool {
     let matched = allow.matches(file);
     for &i in &matched {
         used[i] = true;
@@ -1136,7 +1159,7 @@ fn folder(glob: &str) -> String {
 }
 
 /// `*` stops at `/`; `**` doesn't.
-fn globs<S: AsRef<str>>(patterns: impl IntoIterator<Item = S>) -> anyhow::Result<GlobSet> {
+pub(crate) fn globs<S: AsRef<str>>(patterns: impl IntoIterator<Item = S>) -> anyhow::Result<GlobSet> {
     let mut set = GlobSetBuilder::new();
     for p in patterns {
         set.add(GlobBuilder::new(p.as_ref()).literal_separator(true).build()?);
