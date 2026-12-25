@@ -607,6 +607,26 @@ fn every_fixture_folder_says_where_it_came_from() {
 }
 
 #[test]
+fn agree_reads_every_file_of_a_glob() {
+    let rules = "[[agree]]\nid = 'same-msrv'\nwhy = 'one version'\nat = [\n\
+        { file = 'crates/a/clippy.toml', pattern = '^msrv = \"(.+)\"' },\n\
+        { file = 'crates/*/clippy.toml', pattern = '^msrv = \"(.+)\"' },\n]\n\
+        [[agree]]\nid = 'same-file'\nwhy = 'one file'\nat = [{ file = 'crates/*/clippy.toml' }]\n";
+    let (a, b) = ("msrv = \"1.85\"\n", "msrv = \"1.84\"\n");
+    let files = [("repo-rules.toml", rules), ("crates/a/clippy.toml", a), ("crates/b/clippy.toml", b), ("crates/c/clippy.toml", a)];
+    let root = repo("agree-glob", &files);
+    let (code, out) = repo_rules(&root, &["check"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "crates/b/clippy.toml:1: [same-msrv] `1.84` here, `1.85` at crates/a/clippy.toml:1: one version",
+            "crates/b/clippy.toml:1: [same-file] `msrv = \"1.84\"` here, `msrv = \"1.85\"` at crates/a/clippy.toml:1: one file",
+        ]
+    );
+}
+
+#[test]
 fn every_name_in_the_map_is_a_method() {
     let rules = "[[agree]]\nid = 'porting'\nwhy = 'name a method that exists'\neach = 'in'\nat = [\n\
         { file = 'map.md', pattern = '^\\| [^|]*\\| `([a-z_]+)`', after = '^## Porting map' },\n\
