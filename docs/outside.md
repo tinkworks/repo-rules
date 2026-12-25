@@ -73,9 +73,9 @@ Not settled: 2 reports in ruff's `docs/` depend on the anchor GitHub makes for a
 
 A second, cruder search (a regular expression over the same Markdown files) found no link to a missing file that
 `repo-rules` had not reported, but for one line of prose that only looks like a link definition. It did not look at
-anchors. Links written in HTML are not checked: bat has 50 relative ones, gitoxide 3 and ruff 209. Reading them is part
-of [#57](https://github.com/tinkworks/repo-rules/issues/57).
+anchors. Links written in HTML were not checked: bat has 50 relative ones, gitoxide 3 and ruff 209. A rule can ask for them
+since, with `html = true`.
 
 ## With external links
 
-Not run: repo-rules can't check them yet ([#57](https://github.com/tinkworks/repo-rules/issues/57)).
+Not run: repo-rules 0.5.4 can't check them. [lychee.md](lychee.md) has two of our own repositories, checked since.
