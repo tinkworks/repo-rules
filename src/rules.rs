@@ -1,7 +1,8 @@
 //! The rules file, and checking it against the files' text.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use anyhow::{Context, bail, ensure};
@@ -33,14 +34,17 @@ pub struct Rules {
     mention: Vec<Mention>,
 }
 
-/// Text that must not appear, outside the listed exceptions.
+/// Text that must not appear, or without a `pattern`, files that must not be there, outside the listed exceptions.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Forbid {
     id: String,
     why: String,
     files: Vec<String>,
-    pattern: String,
+    /// Without it, each of `files` is a problem, whatever is in it.
+    pattern: Option<String>,
+    /// Match only this line of each file. Only 1 can be asked for: a shebang, say.
+    line: Option<usize>,
     /// A line that also matches this is fine.
     unless: Option<String>,
     /// A line is also fine when it or the line above matches this: a reason in a comment. With `tokens`, only comments count.
@@ -120,7 +124,7 @@ pub(crate) struct Allow {
 }
 
 /// One value written in several places that must be the same in all of them, or values in one place that must each
-/// be among those in the others.
+/// be among those in the others, or places that must all have the same values.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Agree {
@@ -129,7 +133,11 @@ struct Agree {
     #[serde(default)]
     each: Each,
     at: Vec<Place>,
-    /// Values of the first place that the others needn't have. Only with `each = "in"`.
+    /// No place may have a value twice. Not with `each = "same"`, where every value is the same one.
+    #[serde(default)]
+    once: bool,
+    /// Values that may be missing: with `each = "in"` those of the first place from the others, with `each = "set"` those
+    /// of any place from any other.
     #[serde(default)]
     allow: Vec<AllowValue>,
 }
@@ -143,6 +151,8 @@ enum Each {
     Same,
     /// Every value of the first place is among the values of the rest.
     In,
+    /// Every place has the values of all the others, in any order.
+    Set,
 }
 
 #[derive(Deserialize)]
@@ -435,6 +445,7 @@ impl Rules {
             bail!("{}: `tokens` has no comments, so `skip` can't leave them out", r.id);
         }
         for r in &rules.forbid {
+            r.config().with_context(|| format!("rule `{}`", r.id))?;
             ensure!(r.may.is_none() || r.boundary.is_none(), "{}: `boundary` says who may use it, so it can't have `may`", r.id);
             ensure!(r.excuse.is_none() || r.boundary.is_none(), "{}: `boundary` says who may use it, so it can't have `excuse`", r.id);
             r.code_config().with_context(|| format!("rule `{}`", r.id))?;
@@ -446,8 +457,12 @@ impl Rules {
         for a in &rules.agree {
             ensure!(!a.at.is_empty(), "{}: needs a place to look in", a.id);
             match a.each {
-                Each::Same => ensure!(a.allow.is_empty(), "{}: `allow` excuses a value only with `each = \"in\"`", a.id),
+                Each::Same => {
+                    ensure!(a.allow.is_empty(), "{}: `allow` excuses a value only with `each = \"in\"` or `each = \"set\"`", a.id);
+                    ensure!(!a.once, "{}: `once` needs `each = \"in\"` or `each = \"set\"`: without, every value is the same one", a.id);
+                }
                 Each::In => ensure!(a.at.len() > 1, "{}: `each = \"in\"` needs a place to look in and one to look for it", a.id),
+                Each::Set => ensure!(a.at.len() > 1, "{}: `each = \"set\"` needs two places to compare", a.id),
             }
         }
         for r in &rules.require {
@@ -566,7 +581,9 @@ impl Rules {
             }
         }
         for r in self.forbid.iter().filter(|r| on(&r.id)) {
-            if r.may.is_none() {
+            if r.pattern.is_none() {
+                r.check_files(paths, tree, &mut out).with_context(|| format!("rule `{}`", r.id))?;
+            } else if r.may.is_none() {
                 r.check(paths, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
             }
         }
@@ -638,6 +655,8 @@ const NO_BLOCK: &str = "no file has a fenced code block in a language `code` nam
 /// Finds what a `forbid` forbids in a file's text.
 struct Finder {
     pattern: Regex,
+    /// The last line it looks at, if not the file's last.
+    line: Option<usize>,
     unless: Option<Regex>,
     excuse: Option<Regex>,
     tokens: Option<Lexer>,
@@ -691,7 +710,7 @@ impl Finder {
         match self.tokens {
             None => {
                 let mut above = None;
-                for ((n, raw), as_is) in (1..).zip(text.lines()).zip(whole.lines()) {
+                for ((n, raw), as_is) in (1..).zip(text.lines()).zip(whole.lines()).take(self.line.unwrap_or(usize::MAX)) {
                     let above = above.replace((n, as_is));
                     let inside;
                     let raw = match &mut code {
@@ -751,6 +770,37 @@ fn on_line(p: &Regex, n: usize, raw: &str) -> bool {
 }
 
 impl Forbid {
+    /// What `line` and a missing `pattern` can't be used with, checked once when the rules are read.
+    fn config(&self) -> anyhow::Result<()> {
+        if let Some(line) = self.line {
+            ensure!(line == 1, "`line` can only be 1, the first line");
+            ensure!(self.tokens.is_none(), "with `tokens` there are no lines, so it can't have `line`");
+            ensure!(self.boundary.is_none(), "a boundary rule reads whole files, so it can't have `line`");
+            ensure!(self.code.is_none(), "a file's first line is never inside a code block, so `code` can't have `line`");
+        }
+        if self.pattern.is_none() {
+            let keys = [
+                ("line", self.line.is_some()),
+                ("unless", self.unless.is_some()),
+                ("excuse", self.excuse.is_some()),
+                ("tokens", self.tokens.is_some()),
+                ("code", self.code.is_some()),
+                ("skip", !self.skip.is_empty()),
+                ("boundary", self.boundary.is_some()),
+                ("may", self.may.is_some()),
+            ];
+            if let Some((key, _)) = keys.iter().find(|(_, set)| *set) {
+                bail!("without `pattern`, each file is a problem and none is read, so it can't have `{key}`");
+            }
+        }
+        Ok(())
+    }
+
+    /// The pattern of a rule that reads files.
+    fn pattern(&self) -> anyhow::Result<Regex> {
+        Ok(Regex::new(self.pattern.as_deref().context("needs a `pattern`")?)?)
+    }
+
     fn finder(&self) -> anyhow::Result<Finder> {
         let unless = self.unless.as_deref().map(Regex::new).transpose()?;
         let excuse = self.excuse.as_deref().map(Regex::new).transpose()?;
@@ -758,7 +808,8 @@ impl Forbid {
         ensure!(!unless.as_ref().is_some_and(|u| u.is_match("")), "`unless` matches an empty line");
         ensure!(!excuse.as_ref().is_some_and(|e| e.is_match("")), "`excuse` matches an empty line");
         Ok(Finder {
-            pattern: Regex::new(&self.pattern)?,
+            pattern: self.pattern()?,
+            line: self.line,
             unless,
             excuse,
             tokens: self.tokens,
@@ -906,6 +957,30 @@ impl Forbid {
         }
     }
 
+    /// Without a `pattern`: no file matches, outside the exceptions. No file is read. That none matches is what the rule
+    /// asks for, so it is no error; a glob that starts in a folder that isn't there is a note, as it may be a typo.
+    fn check_files(&self, paths: &[String], tree: &Tree<'_>, out: &mut Checked) -> anyhow::Result<()> {
+        let files = Globs::new(&self.files)?;
+        let allow = globs(self.allow.iter().map(|a| &a.files))?;
+        let mut used = vec![false; self.allow.len()];
+        for path in paths.iter().filter(|p| files.is_match(p)) {
+            if !excused(&allow, path, &mut used) {
+                out.problems.push(Problem { at: path.clone(), id: self.id.clone(), message: self.why.clone() });
+            }
+        }
+        for glob in included(&self.files) {
+            let folder = folder(glob);
+            // One file, or a whole folder: that it is gone is the point, so ask about the folder above.
+            let whole = glob.strip_prefix(folder.as_str()).is_some_and(|rest| matches!(rest, "" | "/**"));
+            let folder = if whole { split(&folder).0 } else { &folder };
+            if matches!(tree.resolve(folder)?, Found::Missing(_)) {
+                out.notes.push(format!("[{}] `{glob}` can match nothing: there is no folder `{folder}`", self.id));
+            }
+        }
+        out.problems.extend(self.allow.iter().zip(used).filter(|(_, used)| !used).map(|(a, _)| self.unneeded(a)));
+        Ok(())
+    }
+
     fn check(&self, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
         let files = Globs::new(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
@@ -936,7 +1011,7 @@ impl Forbid {
         self.note_excused(excused, "", out);
         // With `unless`, lines that match are expected, so none at all is worth saying.
         if self.unless.is_some() && !found {
-            out.notes.push(format!("[{}] `{}` matches nothing, so `unless` was not needed", self.id, self.pattern));
+            out.notes.push(format!("[{}] `{}` matches nothing, so `unless` was not needed", self.id, finder.pattern));
         }
         match &self.boundary {
             // With a boundary, each entry is a crate and gets its own, more precise, stale report.
@@ -964,14 +1039,14 @@ impl Forbid {
         if let Some(out) = self.files.iter().find(|f| f.starts_with('!')) {
             bail!("a boundary rule reads every crate, so `files` can't leave out `{out}`");
         }
-        let pattern = Regex::new(&self.pattern)?;
+        let pattern = self.pattern()?;
         ensure!(pattern.is_match("unsafe_code = \"allow\""), "`pattern` must match `unsafe_code`, or a crate could opt in unseen");
         Ok(())
     }
 
     /// Each allowed crate exists, uses what the rule forbids, and sets the boundary lints.
     fn check_boundary(&self, boundary: &Boundary, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
-        let pattern = Regex::new(&self.pattern)?;
+        let pattern = self.pattern()?;
         for a in &self.allow {
             let at = format!("allow `{}`", a.files);
             let dir = a.files.strip_suffix("/**").filter(|d| !d.is_empty() && !d.contains(['*', '?', '[', ']', '{', '}', '\\']));
@@ -1085,13 +1160,15 @@ impl Agree {
         for place in &self.at {
             found.push(place.values(read)?);
         }
-        match self.each {
-            Each::Same => self.same(&found, problems),
-            Each::In => {
-                self.within(&found, problems);
-                Ok(())
-            }
+        if self.once {
+            self.repeated(&found, problems);
         }
+        match self.each {
+            Each::Same => self.same(&found, problems)?,
+            Each::In => self.excuse(self.within(&found), problems),
+            Each::Set => self.excuse(self.unshared(&found), problems),
+        }
+        Ok(())
     }
 
     /// Every value is the first one.
@@ -1113,20 +1190,63 @@ impl Agree {
         Ok(())
     }
 
-    /// Every value of the first place is among the values of the rest.
-    fn within(&self, found: &[Vec<(String, String)>], problems: &mut Vec<Problem>) {
-        let among: std::collections::BTreeSet<&str> = found[1..].iter().flatten().map(|(value, _)| value.as_str()).collect();
+    /// A place has a value once: every later one is a problem.
+    fn repeated(&self, found: &[Vec<(String, String)>], problems: &mut Vec<Problem>) {
+        for values in found {
+            let mut first = HashMap::new();
+            for (value, at) in values {
+                match first.entry(value.as_str()) {
+                    Entry::Vacant(e) => {
+                        e.insert(at);
+                    }
+                    Entry::Occupied(e) => problems.push(Problem {
+                        at: at.clone(),
+                        id: self.id.clone(),
+                        message: format!("`{value}` again, first at {}: {}", e.get(), self.why),
+                    }),
+                }
+            }
+        }
+    }
+
+    /// The values of the first place that are not among the values of the rest.
+    fn within<'a>(&self, found: &'a [Vec<(String, String)>]) -> Vec<Missing<'a>> {
+        let among: HashSet<&str> = found[1..].iter().flatten().map(|(value, _)| value.as_str()).collect();
         let mut files: Vec<&str> = self.at[1..].iter().map(|p| p.file.as_str()).collect();
         files.dedup();
+        let missing = found[0].iter().filter(|(value, _)| !among.contains(value.as_str()));
+        missing.map(|(value, at)| Missing { value, at, says: format!("is not one of the values in {}", files.join(", ")) }).collect()
+    }
+
+    /// The values that some place has and another doesn't, each where it is first found.
+    fn unshared<'a>(&self, found: &'a [Vec<(String, String)>]) -> Vec<Missing<'a>> {
+        let sets: Vec<HashSet<&str>> = found.iter().map(|values| values.iter().map(|(value, _)| value.as_str()).collect()).collect();
+        // Two places in one file are told apart by their patterns.
+        let name = |place: &Place| match self.at.iter().filter(|p| p.file == place.file).count() {
+            1 => place.file.clone(),
+            _ => format!("{} (`{}`)", place.file, place.pattern),
+        };
+        let mut seen = HashSet::new();
+        let mut missing = Vec::new();
+        for (value, at) in found.iter().flatten().filter(|(value, _)| seen.insert(value.as_str())) {
+            let lack: Vec<String> =
+                self.at.iter().zip(&sets).filter(|(_, set)| !set.contains(value.as_str())).map(|(place, _)| name(place)).collect();
+            if !lack.is_empty() {
+                missing.push(Missing { value, at, says: format!("is missing from {}", lack.join(", ")) });
+            }
+        }
+        missing
+    }
+
+    /// Reports the values that no `allow` entry lets be missing, and the entries nothing needs.
+    fn excuse(&self, missing: Vec<Missing<'_>>, problems: &mut Vec<Problem>) {
         let mut used = vec![false; self.allow.len()];
-        for (value, at) in found[0].iter().filter(|(value, _)| !among.contains(value.as_str())) {
-            match self.allow.iter().position(|a| &a.value == value) {
+        for Missing { value, at, says } in missing {
+            match self.allow.iter().position(|a| a.value == value) {
                 Some(i) => used[i] = true,
-                None => problems.push(Problem {
-                    at: at.clone(),
-                    id: self.id.clone(),
-                    message: format!("`{value}` is not one of the values in {}: {}", files.join(", "), self.why),
-                }),
+                None => {
+                    problems.push(Problem { at: at.to_owned(), id: self.id.clone(), message: format!("`{value}` {says}: {}", self.why) });
+                }
             }
         }
         for (a, _) in self.allow.iter().zip(used).filter(|(_, used)| !used) {
@@ -1137,6 +1257,13 @@ impl Agree {
             });
         }
     }
+}
+
+/// A value an `agree` finds in one place and not where else it must be.
+struct Missing<'a> {
+    value: &'a str,
+    at: &'a str,
+    says: String,
 }
 
 impl Place {
@@ -1842,6 +1969,88 @@ mod tests {
         assert_eq!(check(mention, &files).unwrap(), [""; 0]);
     }
 
+    const SHEBANG: &str =
+        "[[forbid]]\nid = 'home'\nwhy = 'in scripts/'\nfiles = ['tools/**']\npattern = '^#!.*\\b(bash|dash|zsh|sh)\\b'\nline = 1\n";
+
+    #[test]
+    fn only_the_first_line_can_be_matched() {
+        let files = [("tools/run", "#!/bin/bash\nset -e\n#!/bin/sh\n"), ("tools/data.txt", "x\n#!/bin/sh in a heredoc\n")];
+        assert_eq!(check(SHEBANG, &files).unwrap(), ["tools/run:1: [home] in scripts/"]);
+        assert_eq!(check(&SHEBANG.replace("line = 1\n", ""), &files).unwrap().len(), 3);
+        assert_eq!(check(SHEBANG, &[("tools/run", "\u{feff}#!/bin/sh\r\n"), ("tools/empty", "")]).unwrap().len(), 1);
+        // The rest of the rule works as on any line.
+        assert_eq!(check(&format!("{SHEBANG}unless = 'bash'\n"), &files).unwrap(), [""; 0]);
+        assert_eq!(check(&format!("{SHEBANG}allow = [{{ files = 'tools/data.txt', why = 'data' }}]\n"), &files).unwrap().len(), 2);
+        let grow = format!("{SHEBANG}may = 'not-grow'\n");
+        assert_eq!(run(&grow, &files, Some(&[("tools/run", "#!/bin/sh")])).unwrap().problems, []);
+        assert_eq!(run(&grow, &files, Some(&[("tools/run", "\n#!/bin/sh")])).unwrap().problems.len(), 2);
+        assert!(check(SHEBANG, &[("x", "")]).is_err(), "no file matches");
+        for bad in [
+            SHEBANG.replace("line = 1", "line = 0"),
+            SHEBANG.replace("line = 1", "line = 2"),
+            format!("{SHEBANG}tokens = 'rust'\n"),
+            format!("{SHEBANG}code = ['sh']\n"),
+            boundary("'rust::x'").replacen("[[forbid]]\n", "[[forbid]]\nline = 1\n", 1),
+        ] {
+            assert!(Rules::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    const NO_SH: &str = "[[forbid]]\nid = 'sh'\nwhy = 'in scripts/'\nfiles = ['tools/**/*.sh', '!tools/gen/**']\n";
+
+    #[test]
+    fn without_a_pattern_each_file_is_a_problem_once_and_none_is_read() {
+        let check = |rules: &str, paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
+            let tree = Tree::new(paths.iter().map(|p| (p.clone(), Entry::File)));
+            let mut read = |_: &str| -> anyhow::Result<String> { panic!("reads no file") };
+            let got = Rules::parse(rules).unwrap().check(&[], &paths, &tree, &mut read, None).unwrap();
+            (got.problems.iter().map(ToString::to_string).collect::<Vec<_>>(), got.notes)
+        };
+        let some = ["tools/a.sh", "tools/b/c.sh", "tools/gen/d.sh", "tools/run", "scripts/e.sh"];
+        let (problems, notes) = check(NO_SH, &some);
+        assert_eq!(problems, ["tools/a.sh: [sh] in scripts/", "tools/b/c.sh: [sh] in scripts/"]);
+        assert_eq!(notes, [""; 0]);
+        // An exception goes stale once its files are gone.
+        let allow = format!("{NO_SH}allow = [{{ files = 'tools/a.sh', why = 'old' }}]\n");
+        assert_eq!(check(&allow, &some).0, ["tools/b/c.sh: [sh] in scripts/"]);
+        let stale = "allow `tools/a.sh`: [sh] nothing there needs this exception any more; delete it (old)";
+        assert_eq!(check(&allow, &["tools/run", "tools/gen/d.sh"]).0, [stale]);
+    }
+
+    #[test]
+    fn no_forbidden_file_holds_and_a_folder_that_is_not_there_is_a_note() {
+        let notes = |glob: &str| {
+            let (problems, notes) = both(&NO_SH.replace("'tools/**/*.sh', '!tools/gen/**'", glob), &[("tools/run", "")]);
+            assert_eq!(problems, [""; 0], "{glob}");
+            notes
+        };
+        for fine in ["'tools/*.sh'", "'**/*.sh'", "'.env'", "'tools/.env'", "'old/**'"] {
+            assert_eq!(notes(fine), [""; 0], "{fine}");
+        }
+        assert_eq!(notes("'tols/*.sh', 'tools/*.sh'"), ["[sh] `tols/*.sh` can match nothing: there is no folder `tols`"]);
+        assert_eq!(notes("'tols/.env'"), ["[sh] `tols/.env` can match nothing: there is no folder `tols`"]);
+    }
+
+    #[test]
+    fn what_reads_a_file_needs_a_pattern() {
+        assert!(Rules::parse(NO_SH).is_ok());
+        for key in [
+            "line = 1",
+            "unless = 'x'",
+            "excuse = 'x'",
+            "tokens = 'rust'",
+            "code = ['sh']",
+            "skip = ['tests']",
+            "may = 'not-grow'",
+            "boundary = { lints = ['a::b'] }",
+        ] {
+            let Err(error) = Rules::parse(&format!("{NO_SH}{key}\n")) else { panic!("{key} is read") };
+            let error = format!("{error:#}");
+            assert!(error.contains("without `pattern`"), "{key}: {error}");
+        }
+    }
+
     #[test]
     fn an_exception_covers_its_files_and_goes_stale() {
         let rules = format!("{NO_SLEEP}allow = [{{ files = 'src/clock.rs', why = 'the one clock' }}]\n");
@@ -2176,6 +2385,49 @@ mod tests {
         assert_eq!(got, [not("typo", 6), "allow `swipe`: [porting] nothing needs this exception any more; delete it (old)".to_owned()]);
     }
 
+    const FIELDS: &str = "[[agree]]\nid = 'fields'\nwhy = 'one line for each'\neach = 'set'\nonce = true\nat = [\n\
+        { file = 'state.rs', pattern = '^    pub ([a-z_]+):' },\n\
+        { file = 'table.rs', pattern = '^    ([a-z_]+) =>' },\n]\n";
+
+    #[test]
+    fn places_that_are_one_set_have_the_same_values() {
+        let state = ("state.rs", "    pub a: u8,\n    pub b: u8,\n");
+        assert_eq!(check(FIELDS, &[state, ("table.rs", "    b => 1,\n    a => 2,\n")]).unwrap(), [""; 0], "in any order");
+        let files = [state, ("table.rs", "    a => 1,\n    a => 2,\n    gone => 3,\n    gone => 4,\n")];
+        let again = [
+            "table.rs:2: [fields] `a` again, first at table.rs:1: one line for each",
+            "table.rs:4: [fields] `gone` again, first at table.rs:3: one line for each",
+        ];
+        let b = "state.rs:2: [fields] `b` is missing from table.rs: one line for each";
+        let gone = "table.rs:3: [fields] `gone` is missing from state.rs: one line for each";
+        assert_eq!(check(FIELDS, &files).unwrap(), [again[0], again[1], b, gone]);
+        assert_eq!(check(&FIELDS.replace("once = true\n", ""), &files).unwrap(), [b, gone]);
+        // `allow` lets a value be missing from either side, not be there twice.
+        let allowed = format!(
+            "{FIELDS}allow = [{{ value = 'b', why = '' }}, {{ value = 'gone', why = '' }}, {{ value = 'a', why = 'old' }}, {{ value = 'x', why = 'old' }}]\n"
+        );
+        let unused = |v: &str| format!("allow `{v}`: [fields] nothing needs this exception any more; delete it (old)");
+        assert_eq!(check(&allowed, &files).unwrap(), [again[0], again[1], &unused("a"), &unused("x")]);
+    }
+
+    #[test]
+    fn a_value_names_every_place_of_the_set_that_lacks_it() {
+        let rules = "[[agree]]\nid = 's'\nwhy = 'same'\neach = 'set'\nat = [\n\
+            { file = 'a', pattern = '^x (.)' },\n{ file = 'a', pattern = '^y (.)' },\n{ file = 'b', pattern = '(.)' },\n]\n";
+        let got = check(rules, &[("a", "x 1\nx 2\ny 1\ny 3"), ("b", "1\n3")]).unwrap();
+        assert_eq!(got, ["a:2: [s] `2` is missing from a (`^y (.)`), b: same", "a:4: [s] `3` is missing from a (`^x (.)`): same"]);
+    }
+
+    #[test]
+    fn once_counts_in_each_place_of_an_in() {
+        let once = PORTING.replace("each = 'in'", "each = 'in'\nonce = true");
+        let files = |more: &'static str| [("map.md", "## Porting map\n| a | `tap` |\n"), ("methods.rs", METHODS), ("more.rs", more)];
+        assert_eq!(check(&once, &files("    \"tap\",\n")).unwrap(), [""; 0], "once in each of two places");
+        let got = check(&once, &files("    \"x\",\n    \"x\",\n    \"x\",\n")).unwrap();
+        let again = |line: u32| format!("more.rs:{line}: [porting] `x` again, first at more.rs:1: name a method that exists");
+        assert_eq!(got, [again(2), again(3)]);
+    }
+
     #[test]
     fn a_place_that_can_not_be_read_as_written_is_an_error() {
         let files = |map: &'static str, methods: &'static str| [("map.md", map), ("methods.rs", methods), ("more.rs", "    \"x\",\n")];
@@ -2187,7 +2439,9 @@ mod tests {
         for bad in [
             PORTING.replace("each = 'in'", "each = 'some'"),
             PORTING.replace("each = 'in'", "allow = [{ value = 'none', why = '' }]"),
+            PORTING.replace("each = 'in'", "once = true"),
             "[[agree]]\nid = 'a'\nwhy = ''\neach = 'in'\nat = [{ file = 'a', pattern = '(.)' }]\n".to_owned(),
+            "[[agree]]\nid = 'a'\nwhy = ''\neach = 'set'\nat = [{ file = 'a', pattern = '(.)' }]\n".to_owned(),
             format!("{PORTING}allow = [{{ value = 'none' }}]\n"),
         ] {
             assert!(Rules::parse(&bad).is_err(), "{bad}");

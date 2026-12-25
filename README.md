@@ -1,8 +1,9 @@
 # repo-rules
 
-Checks a repository's written rules without compiling anything: text that must not appear or not spread, values that must
-match across files, numbers that may only move one way, relative links that must resolve, files every folder of a
-kind must have, lines every file of a kind must hold, files a document must name, and the crates allowed to use `unsafe`.
+Checks a repository's written rules without compiling anything: text that must not appear or not spread, files that must
+not be there, values that must match across files, numbers that may only move one way, relative links that must resolve,
+files every folder of a kind must have, lines every file of a kind must hold, files a document must name, and the crates
+allowed to use `unsafe`.
 
 ```console
 $ repo-rules check
@@ -65,6 +66,18 @@ allow = [{ files = "crates/edge/**", why = "mmap and a signal mask" }]
 boundary = { lints = ["rust::unsafe_op_in_unsafe_fn", "clippy::undocumented_unsafe_blocks"] }
 
 [[forbid]]
+id = "script-home"
+why = "shell scripts live in scripts/"
+files = ["tools/**"]
+pattern = '^#!.*\b(bash|dash|zsh|sh)\b'
+line = 1                                    # match only the first line
+
+[[forbid]]
+id = "no-sh-outside"
+why = "shell scripts live in scripts/"
+files = ["tools/**/*.sh"]                   # no `pattern`: no such file may be there
+
+[[forbid]]
 id = "unwrap"
 why = "use expect or ?"
 files = ["src/**/*.rs", "!src/gen/**"]      # `!`: left out, whatever is in it
@@ -103,6 +116,16 @@ at = [
     { file = "src/methods.rs", pattern = '^    \("([a-z_]+)",', after = 'const METHODS', until = '^\];' },
 ]
 allow = [{ value = "none", why = "no method does this" }]
+
+[[agree]]
+id = "fields-listed"
+why = "each field has one line in the table"
+each = "set"                                # every place has the same values, in any order
+once = true                                 # and none of them twice
+at = [
+    { file = "src/state.rs", pattern = '^    pub ([a-z_]+):' },
+    { file = "src/table.rs", pattern = '^    ([a-z_]+) =>' },
+]
 
 [[ratchet]]
 id = "coverage"
@@ -173,6 +196,14 @@ Use `allow` for an exception with a reason, which must go once nothing needs it.
 A UTF-8 byte-order mark at the start of a file is no part of its first line, so `^` matches after it. To forbid the mark
 itself, use a `forbid` with `^\x{FEFF}` and without `tokens`.
 
+With `line = 1`, a `forbid` matches only the first line of each file, such as a shebang; no other line can be asked for.
+It can't be used with `tokens` or `boundary`, nor with `code`, as a file's first line is never inside a block.
+
+Without `pattern`, a `forbid` says that no file `files` matches may be there: each one is a problem, once, at its path. No
+file is read, so a symlink counts as itself, and no other key but `allow` can be used. That nothing matches is what such a
+rule asks for, so it holds where another rule would be exit 2. A glob that starts in a folder that isn't there is a note,
+as it may be a typo; `old/**` and a file's own name are about the folder above.
+
 With `tokens = "rust"`, a `forbid` matches the file's Rust tokens instead, written out as one line: comments are
 gone, two words keep one space between them and there is no other whitespace, and the paths in strings have `.` and
 `x/..` folded out. So `include_str!(\n    "./../../x",\n)` reads `include_str!("../../x",)`, and a match is reported
@@ -193,7 +224,7 @@ block, one without a language too. To say what a line must be, forbid every line
 - `excuse` sees the file's lines as they are, so for a block's first line the one above is the fence.
 - When no file has such a block, that is exit 2, as the languages may be misspelled. With `may = "not-grow"`, a note says
   that nothing was compared when no changed file has one.
-- A file that is not `.md` is exit 2. `tokens`, `skip` and `boundary` can't be used with it.
+- A file that is not `.md` is exit 2. `line`, `tokens`, `skip` and `boundary` can't be used with it.
 
 With `skip`, a `forbid` leaves out parts of a Rust file and still matches a line at a time, at the file's own line
 numbers. `"comments"` reads a comment, a doc comment too, as spaces, or as nothing at the end of a line; `unless` doesn't
@@ -294,6 +325,13 @@ With `each = "in"`, an `agree` doesn't ask for one value: each value of the firs
 other places find, together. An `allow` entry lets one value of the first place be missing from the rest, and is a
 problem once it is found there or is no longer in the first place.
 
+With `each = "set"`, every place must have the same values, in any order. A value that some place lacks is one problem,
+at the first line that has it, and names the places that lack it. An `allow` entry lets one value be missing from any
+place, and is a problem once every place has it or none does.
+
+With `once = true`, next to `each = "in"` or `each = "set"`, a value found again in the same place is a problem, at each
+line after its first. `allow` doesn't excuse that.
+
 A place reads its whole file, or with `after`, from the line after the first one `after` matches, and with `until`,
 up to the first line after that which `until` matches. Both are patterns. Every place must find a value, and an
 `after` or `until` that matches no line is an error.
@@ -358,7 +396,8 @@ An `allow` entry lets through exactly one move, `from` to `to`, and is a problem
 more. Numbers may be written as integers or floats.
 
 A rule can't go quietly out of date. An `allow` entry nothing needs any more is a problem, and a rule whose files or
-values are gone is an error. If nothing matches the `pattern` of a rule with `unless`, the rule holds and a note says so.
+values are gone is an error, but for a `forbid` without `pattern`, which wants them gone.
+If nothing matches the `pattern` of a rule with `unless`, the rule holds and a note says so.
 
 ## Links to other sites
 

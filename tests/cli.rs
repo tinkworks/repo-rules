@@ -49,6 +49,30 @@ fn new_files_count_and_ignored_ones_do_not() {
 }
 
 #[test]
+fn a_file_can_be_forbidden_by_its_first_line_or_its_name() {
+    let rules = "[[forbid]]\nid = 'script-home'\nwhy = 'in scripts/'\nfiles = ['tools/**']\npattern = '^#!.*\\b(bash|dash|zsh|sh)\\b'\nline = 1\n\
+        [[forbid]]\nid = 'no-sh-outside'\nwhy = 'in scripts/'\nfiles = ['tools/**/*.sh']\n";
+    let files = [
+        ("repo-rules.toml", rules),
+        ("tools/run", "#!/bin/bash\nset -e\necho\n"),
+        ("tools/data.txt", "cat <<X\n#!/bin/sh in a heredoc\nX\n"),
+        ("tools/a/b.sh", "one\ntwo\n"),
+    ];
+    let root = repo("first-line", &files);
+    let found = "tools/run:1: [script-home] in scripts/\ntools/a/b.sh: [no-sh-outside] in scripts/\n";
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), found.into()));
+    // The folder is asked of git when no rule listed a file in it.
+    std::fs::remove_dir_all(root.join("tools/a")).expect("remove");
+    let quiet = "repo-rules: 1 rule(s), 0 problem(s)\n";
+    let check = || repo_rules_err(&root, &["check", "--rule", "no-sh-outside"]);
+    assert_eq!(check(), (Some(0), String::new(), quiet.into()));
+    std::fs::remove_dir_all(root.join("tools")).expect("remove");
+    let (code, out, err) = check();
+    assert_eq!((code, out.as_str()), (Some(0), ""));
+    assert!(err.contains("note: [no-sh-outside] `tools/**/*.sh` can match nothing: there is no folder `tools`"), "{err}");
+}
+
+#[test]
 fn naming_a_folder_finds_what_looking_everywhere_finds() {
     // Git is asked only about the folders a rule names. That must not bring back an ignored file or miss a new one.
     let rules = |glob: &str| RULES.replace("**/*.rs", glob);
@@ -608,6 +632,21 @@ fn every_name_in_the_map_is_a_method() {
     assert_eq!(repo_rules(&root, &["check"]), (Some(1), stale.into()));
     std::fs::write(root.join("map.md"), "| a | `tap` |\n").expect("write");
     assert_eq!(repo_rules(&root, &["check"]).0, Some(2), "the heading is gone");
+}
+
+#[test]
+fn every_field_has_one_line_in_the_table() {
+    let rules = "[[agree]]\nid = 'fields-listed'\nwhy = 'each field has one line in the table'\neach = 'set'\nonce = true\nat = [\n\
+        { file = 'src/state.rs', pattern = '^    pub ([a-z_]+):' },\n\
+        { file = 'src/table.rs', pattern = '^    ([a-z_]+) =>' },\n]\n";
+    let state = "pub struct S {\n    pub a: u8,\n    pub b: u8,\n}\n";
+    let table = "match f {\n    a => 1,\n    a => 2,\n    b => 3,\n    gone => 4,\n}\n";
+    let root = repo("agree-set", &[("repo-rules.toml", rules), ("src/state.rs", state), ("src/table.rs", table)]);
+    let want = "src/table.rs:3: [fields-listed] `a` again, first at src/table.rs:2: each field has one line in the table\n\
+        src/table.rs:5: [fields-listed] `gone` is missing from src/state.rs: each field has one line in the table\n";
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), want.into()));
+    std::fs::write(root.join("src/table.rs"), "    b => 3,\n    a => 1,\n").expect("write");
+    assert_eq!(repo_rules(&root, &["check"]), (Some(0), String::new()));
 }
 
 #[test]
