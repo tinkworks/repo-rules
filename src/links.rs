@@ -296,7 +296,7 @@ fn unescape(text: &str) -> String {
     ENTITY.replace_all(text, one).into_owned()
 }
 
-/// How GitHub reads Markdown; with `heading_ids`, also mdBook's `## Title {#id}`.
+/// How GitHub reads Markdown; with `heading_ids`, also mdBook's `## Title {#id}` and `MkDocs`' `## Title {: #id }`.
 pub(crate) fn options(heading_ids: bool) -> Options {
     let mut options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     if heading_ids {
@@ -306,15 +306,17 @@ pub(crate) fn options(heading_ids: bool) -> Options {
 }
 
 /// The anchors GitHub gives the headings of a Markdown file, and the `id`s of its HTML (and `<a name>`). With
-/// `heading_ids`, a heading's `{#id}` is its anchor instead.
+/// `heading_ids`, a heading's `{#id}` or `{: #id }` is its anchor instead.
 pub(crate) fn anchors(text: &str, heading_ids: bool) -> BTreeSet<String> {
     let mut found = Anchors::default();
     // An HTML block comes a line at a time, and a tag or a comment may wrap.
     let mut block: Option<String> = None;
     for event in Parser::new_ext(text.strip_prefix('\u{feff}').unwrap_or(text), options(heading_ids)) {
         match event {
-            Event::Start(Tag::Heading { id, .. }) => {
-                found.id = id.map(|id| lowercase(&id));
+            Event::Start(Tag::Heading { id, attrs, .. }) => {
+                // The parser skips the `:` of `{: #id }`, but takes the `:#id` of `{:#id}` for a key.
+                let id = id.as_deref().or_else(|| attrs.iter().find_map(|(key, _)| key.strip_prefix(":#")));
+                found.id = id.map(lowercase);
                 found.title = Some(String::new());
             }
             Event::End(TagEnd::Heading(_)) => found.end_heading(),
@@ -728,6 +730,15 @@ mod tests {
             broken_with(&files, true),
             ["README.md:3: #config-cfg: no heading #config-cfg in README.md", "README.md:3: #config: no heading #config in README.md"]
         );
+    }
+
+    /// #90: so does the `{: #id }` of Python-Markdown's `attr_list`, which `MkDocs` sites use, with its spaces or without.
+    #[test]
+    fn a_python_markdown_heading_id_is_an_anchor_only_with_the_option() {
+        let text = "### `preview` {: #format_preview }\n\n## Tight {:#tight-id}\n\n## Class {: .wide #Classed }\n\nSetext {:#under }\n---\n\n## None {: .wide }\n";
+        assert_eq!(anchors(text, true), ["format_preview", "tight-id", "classed", "under", "none"].map(str::to_owned).into());
+        let as_text = ["preview--format_preview-", "tight-tight-id", "class--wide-classed-", "setext-under-", "none--wide-"];
+        assert_eq!(anchors(text, false), as_text.map(str::to_owned).into());
     }
 
     /// #70: a footnote's number is part of the heading, counted in the order of the references.

@@ -619,6 +619,26 @@ fn every_fixture_folder_says_where_it_came_from() {
 }
 
 #[test]
+fn agree_reads_every_file_of_a_glob() {
+    let rules = "[[agree]]\nid = 'same-msrv'\nwhy = 'one version'\nat = [\n\
+        { file = 'crates/a/clippy.toml', pattern = '^msrv = \"(.+)\"' },\n\
+        { file = 'crates/*/clippy.toml', pattern = '^msrv = \"(.+)\"' },\n]\n\
+        [[agree]]\nid = 'same-file'\nwhy = 'one file'\nat = [{ file = 'crates/*/clippy.toml' }]\n";
+    let (a, b) = ("msrv = \"1.85\"\n", "msrv = \"1.84\"\n");
+    let files = [("repo-rules.toml", rules), ("crates/a/clippy.toml", a), ("crates/b/clippy.toml", b), ("crates/c/clippy.toml", a)];
+    let root = repo("agree-glob", &files);
+    let (code, out) = repo_rules(&root, &["check"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "crates/b/clippy.toml:1: [same-msrv] `1.84` here, `1.85` at crates/a/clippy.toml:1: one version",
+            "crates/b/clippy.toml:1: [same-file] `msrv = \"1.84\"` here, `msrv = \"1.85\"` at crates/a/clippy.toml:1: one file",
+        ]
+    );
+}
+
+#[test]
 fn every_name_in_the_map_is_a_method() {
     let rules = "[[agree]]\nid = 'porting'\nwhy = 'name a method that exists'\neach = 'in'\nat = [\n\
         { file = 'map.md', pattern = '^\\| [^|]*\\| `([a-z_]+)`', after = '^## Porting map' },\n\
@@ -677,6 +697,21 @@ fn this_repository_keeps_its_own_rules() {
     assert_eq!(repo_rules(Path::new(env!("CARGO_MANIFEST_DIR")), &["check"]), (Some(0), String::new()));
 }
 
+#[test]
+fn an_unpinned_action_is_reported_unless_it_is_commented_out() {
+    let rules = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("repo-rules.toml")).expect("read");
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let workflow = format!(
+        "steps:\n  - uses: a/dash@v1\n  - name: x\n    uses: a/key@v1\nuses: a/start@v1\n\
+         #   uses: a/comment@v1\n  # - uses: a/comment@v1\n  - run: x # uses: a/comment@v1\n\
+         \x20 - uses: a/pinned@{sha} # v1\n  - uses: ./local\n"
+    );
+    let root = repo("pinned-actions", &[("repo-rules.toml", &*rules), (".github/workflows/a.yml", &*workflow)]);
+    let found: String =
+        [2, 4, 5].map(|line| format!(".github/workflows/a.yml:{line}: [pinned-actions] pin actions to a full commit SHA\n")).concat();
+    assert_eq!(repo_rules(&root, &["check", "--rule", "pinned-actions"]), (Some(1), found));
+}
+
 /// The rules `docs/outside.md` was measured with must stay ones that can be run, and each must be on the page.
 #[test]
 fn the_rules_tried_outside_tinkworks_still_parse_and_are_on_the_page() {
@@ -692,6 +727,16 @@ fn the_rules_tried_outside_tinkworks_still_parse_and_are_on_the_page() {
         names.push(name);
     }
     assert_eq!(names.len(), 5, "{names:?}");
+}
+
+#[test]
+fn an_action_of_the_same_repository_needs_no_pin() {
+    let rules = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("repo-rules.toml")).expect("read");
+    let workflow = "jobs:\n  a:\n    uses: $/.github/workflows/b.yml\n  b:\n    steps:\n      - uses: $/.github/actions/x\n\
+        \x20     - uses: \"$/.github/actions/x\"\n      - uses: ./.github/actions/x\n      - uses: a/tag@v1\n      - uses: $a/tag@v1\n";
+    let root = repo("same-repository-actions", &[("repo-rules.toml", &*rules), (".github/workflows/a.yml", workflow)]);
+    let found = [9, 10].map(|line| format!(".github/workflows/a.yml:{line}: [pinned-actions] pin actions to a full commit SHA\n"));
+    assert_eq!(repo_rules(&root, &["check", "--rule", "pinned-actions"]), (Some(1), found.concat()));
 }
 
 #[test]
