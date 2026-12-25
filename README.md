@@ -110,6 +110,16 @@ at = [
 ]
 allow = [{ value = "none", why = "no method does this" }]
 
+[[agree]]
+id = "fields-listed"
+why = "each field has one line in the table"
+each = "set"                                # every place has the same values, in any order
+once = true                                 # and none of them twice
+at = [
+    { file = "src/state.rs", pattern = '^    pub ([a-z_]+):' },
+    { file = "src/table.rs", pattern = '^    ([a-z_]+) =>' },
+]
+
 [[ratchet]]
 id = "coverage"
 why = "coverage only goes up"
@@ -294,6 +304,13 @@ only one value is an error, but a pattern that stops matching some of them is no
 With `each = "in"`, an `agree` doesn't ask for one value: each value of the first place must be one of the values the
 other places find, together. An `allow` entry lets one value of the first place be missing from the rest, and is a
 problem once it is found there or is no longer in the first place.
+
+With `each = "set"`, every place must have the same values, in any order. A value that some place lacks is one problem,
+at the first line that has it, and names the places that lack it. An `allow` entry lets one value be missing from any
+place, and is a problem once every place has it or none does.
+
+With `once = true`, next to `each = "in"` or `each = "set"`, a value found again in the same place is a problem, at each
+line after its first. `allow` doesn't excuse that.
 
 A place reads its whole file, or with `after`, from the line after the first one `after` matches, and with `until`,
 up to the first line after that which `until` matches. Both are patterns. Every place must find a value, and an
