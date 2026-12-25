@@ -5,6 +5,7 @@ Checks a repository's written rules without compiling anything.
 ## Map
 
 - `src/rules.rs`: the rules file and checking it. Files come in through a closure, so tests need no disk.
+- `src/blocks.rs`: the lines inside Markdown's fenced code blocks, for a `forbid` with `code`.
 - `src/links.rs`: the relative links in Markdown: their targets, and the headings a `#anchor` may name.
 - `src/sites.rs`: links to other sites (`check --external`): which to check, retries, redirects, limits, the cache's text.
   Pages come in through a closure, so its tests need no network.

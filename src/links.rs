@@ -108,14 +108,14 @@ pub(crate) fn missing_line(anchor: &str, has: usize) -> Option<&str> {
 }
 
 /// The line of each place in a text, from 1.
-struct Lines(Vec<usize>);
+pub(crate) struct Lines(Vec<usize>);
 
 impl Lines {
-    fn of(text: &str) -> Self {
+    pub(crate) fn of(text: &str) -> Self {
         Self(std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect())
     }
 
-    fn at(&self, at: usize) -> usize {
+    pub(crate) fn at(&self, at: usize) -> usize {
         self.0.partition_point(|start| *start <= at)
     }
 }
@@ -297,7 +297,7 @@ fn unescape(text: &str) -> String {
 }
 
 /// How GitHub reads Markdown; with `heading_ids`, also mdBook's `## Title {#id}` and `MkDocs`' `## Title {: #id }`.
-fn options(heading_ids: bool) -> Options {
+pub(crate) fn options(heading_ids: bool) -> Options {
     let mut options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     if heading_ids {
         options |= Options::ENABLE_HEADING_ATTRIBUTES;
