@@ -1831,7 +1831,7 @@ mod tests {
     }
 
     const SHEBANG: &str =
-        "[[forbid]]\nid = 'home'\nwhy = 'in scripts/'\nfiles = ['tools/**']\npattern = '^#!.*\\b(ba|z|da)?sh\\b'\nline = 1\n";
+        "[[forbid]]\nid = 'home'\nwhy = 'in scripts/'\nfiles = ['tools/**']\npattern = '^#!.*\\b(bash|dash|zsh|sh)\\b'\nline = 1\n";
 
     #[test]
     fn only_the_first_line_can_be_matched() {

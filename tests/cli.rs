@@ -50,7 +50,7 @@ fn new_files_count_and_ignored_ones_do_not() {
 
 #[test]
 fn a_file_can_be_forbidden_by_its_first_line_or_its_name() {
-    let rules = "[[forbid]]\nid = 'script-home'\nwhy = 'in scripts/'\nfiles = ['tools/**']\npattern = '^#!.*\\b(ba|z|da)?sh\\b'\nline = 1\n\
+    let rules = "[[forbid]]\nid = 'script-home'\nwhy = 'in scripts/'\nfiles = ['tools/**']\npattern = '^#!.*\\b(bash|dash|zsh|sh)\\b'\nline = 1\n\
         [[forbid]]\nid = 'no-sh-outside'\nwhy = 'in scripts/'\nfiles = ['tools/**/*.sh']\n";
     let files = [
         ("repo-rules.toml", rules),

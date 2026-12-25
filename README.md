@@ -69,7 +69,7 @@ boundary = { lints = ["rust::unsafe_op_in_unsafe_fn", "clippy::undocumented_unsa
 id = "script-home"
 why = "shell scripts live in scripts/"
 files = ["tools/**"]
-pattern = '^#!.*\b(ba|z|da)?sh\b'
+pattern = '^#!.*\b(bash|dash|zsh|sh)\b'
 line = 1                                    # match only the first line
 
 [[forbid]]
