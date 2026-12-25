@@ -70,6 +70,7 @@ files = ["src/**/*.rs"]
 pattern = '\.unwrap\(\)'
 may = "not-grow"                            # old ones may stay, a change may not add one
 skip = ["comments", "tests"]                # leave out comments and `#[cfg(test)]` items
+excuse = '// unwrap-ok: \w'                 # fine with this on the line or the line above
 
 [[link]]
 id = "links"
@@ -141,7 +142,8 @@ With `tokens = "rust"`, a `forbid` matches the file's Rust tokens instead, writt
 gone, two words keep one space between them and there is no other whitespace, and the paths in strings have `.` and
 `x/..` folded out. So `include_str!(\n    "./../../x",\n)` reads `include_str!("../../x",)`, and a match is reported
 at the line its first token is on. Write the pattern for that form: `unsafe fn`, `f(a,b)`. `^` and `$` are the
-start and end of the file, and `unless` is an error, as there are no lines to excuse. It is not a parser: it knows
+start and end of the file, and `unless` is an error, as there are no lines to excuse (use `excuse`).
+It is not a parser: it knows
 comments, strings and character literals, and a string or comment that doesn't end is exit 2. Paths are folded by
 their text, so `concat!` and symlinks are not followed. A string literal that spans lines keeps its newline.
 
@@ -155,6 +157,14 @@ its first attribute to its closing brace or `;`. What comes after it is checked.
   nothing out.
 - With `tokens`, only `"tests"` can be used, as there are no comments. `boundary` can't be used with `skip`.
 - A file that is not `.rs`, or has a string or comment that doesn't end, is exit 2.
+
+With `excuse`, a `forbid` lets a line through when that line or the one above matches: `// unwrap-ok: <why>`, say. A
+comment two lines up excuses nothing, and one at the end of a line of code also counts for the line below it. With
+`tokens`, the line is the one the match is reported at, and `excuse` is matched against each comment there, a block
+comment a line at a time, never against code or strings. A note says how many lines it let through, so they stay
+visible; with `may = "not-grow"`, those in the files that changed. An `allow` entry whose files have only excused lines
+is not needed. With `skip`, `excuse` still sees the comments and items that are left out. It can't be used with
+`boundary`. Leave it out, and only `allow` lets a site through.
 
 With `boundary`, each `allow` entry of a `forbid` is one crate, written `<crate directory>/**`: the manifest there
 must exist, the crate's Rust files must match `pattern` (an `unsafe_code` opt-out alone doesn't count), and
@@ -172,8 +182,8 @@ site that reached the base some other way fails nobody else's change.
 - A site may move between the files a change touches. A deleted file counts at the base, and a renamed one there under
   its old path, if `files` matches that and `allow` doesn't: what comes from outside the rule is new to it.
 - When none of the files it counts in changed, the rule holds and a note says that nothing was compared.
-- `unless`, `tokens`, `skip` and `allow` work as without it; the files `allow` names are read each time, to tell when an entry
-  is no longer needed. `boundary` can't be used with it.
+- `unless`, `excuse`, `tokens`, `skip` and `allow` work as without it; the files `allow` names are read each time, to
+  tell when an entry is no longer needed. `boundary` can't be used with it.
 - A symlink is not counted, with a note when the change touches it: its text is another file's.
 - `repo-rules list --counts` reads the whole repository and prints each such rule's sites per file, the most first. At
   0, delete `may`: then the rule forbids every site.
@@ -298,7 +308,7 @@ values are gone is an error. If nothing matches the `pattern` of a rule with `un
 
 - A `ratchet` or a `may = "not-grow"` can't compare a file that went through a git filter at the base, such as Git LFS: that is exit 2. It
   needs git 2.40 or newer.
-- Without `tokens` or `skip`, it reads text, not Rust: a match in a comment counts. One in a string always does.
+- Without `tokens` or `skip = ["comments"]`, it reads text, not Rust: a match in a comment counts. One in a string always does.
 - For rules about the shape of code, use [ast-grep](https://ast-grep.github.io).
 
 ## License
