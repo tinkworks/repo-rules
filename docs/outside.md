@@ -57,7 +57,7 @@ The slowest single run was 199 ms, on ruff, so no case was slow.
 | --- | --- | --- | --- |
 | rustls, `website/content/` | 19 | the site generator resolves `/x.svg` and `@/page.md` | an `allow` entry for the folder: then none is left |
 | ruff, `docs/` | 92 | links to pages written when the site is built, which git ignores | an `allow` entry for the folder |
-| ruff, `docs/editors/migration.md` | 5 | the site reads `{: #id }` as a heading's id | [#90](https://github.com/tinkworks/repo-rules/issues/90) |
+| ruff, `docs/editors/migration.md` | 5 | the site reads `{: #id }` as a heading's id | `heading_ids = true`, which wasn't set ([#90](https://github.com/tinkworks/repo-rules/issues/90)) |
 | ruff, `.agents/` | 7 | a template whose targets are placeholders | an `allow` entry for the folder |
 | ruff, `pinned-actions` | 65 | `uses: $/...` is the same repository | [#89](https://github.com/tinkworks/repo-rules/issues/89) |
 | gitoxide, `pinned-actions` | 1 | the `uses:` line is commented out | [#88](https://github.com/tinkworks/repo-rules/issues/88) |

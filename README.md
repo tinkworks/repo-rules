@@ -265,7 +265,8 @@ is for the server: `guide.md?plain=1` is `guide.md`, and there `#L10` and `#L10-
 Links to other sites aren't fetched, unless [asked](#links-to-other-sites). A changelog fragment (`changelog.d/*.md`, but its `README.md`) is read from the
 root, where release folds it into `CHANGELOG.md`.
 
-With `heading_ids = true`, a heading written `## Title {#id}`, as mdBook has it, is `#id` and its text makes no anchor.
+With `heading_ids = true`, a heading written `## Title {#id}`, as mdBook has it, or `## Title {: #id }`, as MkDocs has it
+(Python-Markdown's `attr_list`), is `#id` and its text makes no anchor.
 A `{.class}` or `{key=value}` there leaves the heading's text too. GitHub renders none of these, so it is off by default,
 and then they are part of the text.
 
