@@ -80,6 +80,29 @@ fn naming_a_folder_finds_what_looking_everywhere_finds() {
 }
 
 #[test]
+fn a_folder_left_out_is_not_read_and_a_typo_is_a_note() {
+    let rules = |files: &str| RULES.replace("['**/*.rs']", files);
+    let files = [("repo-rules.toml", ""), ("src/a.rs", "// TODO\n"), ("src/gen/b.rs", "// TODO\n")];
+    let root = repo("left-out", &files);
+    commit(&root);
+    let check = |files: &str| {
+        std::fs::write(root.join("repo-rules.toml"), rules(files)).expect("write");
+        repo_rules_err(&root, &["check"])
+    };
+    let a = "src/a.rs:1: [todo] file an issue\n";
+    let quiet = "repo-rules: 1 rule(s), 1 problem(s)\n";
+    for text in ["// TODO\n", ""] {
+        std::fs::write(root.join("src/gen/b.rs"), text).expect("write");
+        assert_eq!(check("['src/**/*.rs', '!src/gen/**']"), (Some(1), a.into(), quiet.into()), "{text:?}");
+    }
+    let (code, out, err) = check("['src/**/*.rs', '!src/none/**']");
+    assert_eq!((code, out.as_str()), (Some(1), a));
+    assert!(err.contains("note: [todo] `!src/none/**` leaves out nothing"), "{err}");
+    assert_eq!(check("['src/**/*.rs', '!src/**']").0, Some(2), "nothing is left to check");
+    assert_eq!(check("['!src/gen/**']").0, Some(2));
+}
+
+#[test]
 fn what_cannot_be_checked_is_not_a_pass() {
     let root = repo("unknown", &[("repo-rules.toml", RULES), ("a.rs", "")]);
     assert_eq!(repo_rules(&root, &["check", "--rule", "no-such-rule"]).0, Some(2));
