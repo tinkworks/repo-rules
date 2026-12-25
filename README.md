@@ -2,7 +2,7 @@
 
 Checks a repository's written rules without compiling anything: text that must not appear or not spread, values that must
 match across files, numbers that may only move one way, relative links that must resolve, files every folder of a
-kind must have, files a document must name, and the crates allowed to use `unsafe`.
+kind must have, lines every file of a kind must hold, files a document must name, and the crates allowed to use `unsafe`.
 
 ```console
 $ repo-rules check
@@ -112,6 +112,21 @@ dirs = ["**/testdata", "**/testdata/**"]    # folders that hold a file themselve
 file = "provenance.jsonc"
 up-to = ["testdata"]                        # a folder above also counts, up to the nearest `testdata`
 allow = [{ dirs = "crates/old/testdata/**", why = "predates the rule" }]
+
+[[require]]
+id = "unsafe-policy"
+why = "every crate says whether it may use unsafe"
+dirs = ["crates/*/src"]
+file = "lib.rs"
+pattern = '^#!\[forbid\(unsafe_code\)\]|^// unsafe: \S'   # the file must also hold a line that matches
+
+[[require]]
+id = "crate-lints"
+why = "every crate root denies these lints, or says why not"
+files = ["crates/*/src/lib.rs"]             # each file these match, in place of `dirs` and `file`
+pattern = ['#!\[deny\([^)]*\bclippy::todo\b', '#!\[deny\([^)]*\bclippy::dbg_macro\b']   # a match for each
+tokens = "rust"                             # however the attribute is wrapped
+excuse = '^// lints: \S'                    # or a comment that says why not
 
 [[mention]]
 id = "map"
@@ -245,10 +260,10 @@ replaced by a regular file is that file, as `git add` will have it. A `ratchet` 
 conflict is one file, however many stages git lists for it. A symlink to a folder that a `files` pattern matches is left
 out with a note on stderr.
 
-`require` and `mention` read no file, but they don't take a symlink for a file it doesn't lead to. A symlink counts as the
-file `require` asks for, or as a file a `mention` document must name, only where it leads to a file git lists or would
-add; one that leads nowhere, to a folder or in a loop is a problem of the rule, at the symlink, and one that leaves the
-repository is an error. A name a `mention` document gives (`as`, or `exist.as`) must exist as the file system finds it:
+`require` and `mention` ask which files there are, and don't take a symlink for a file it doesn't lead to. A symlink counts as the
+file `require` asks for or one its `files` match, or as a file a `mention` document must name, only where it leads to a file git lists or would
+add; one that leads nowhere or in a loop is a problem of the rule, at the symlink, one that leads to a folder is left out
+with the note above, and one that leaves the repository is an error. A name a `mention` document gives (`as`, or `exist.as`) must exist as the file system finds it:
 `src/b` with `src/b -> gone` does not exist. A link `[x](guide#nope)` to a symlink `guide -> g.md` is checked against
 the headings of `g.md`.
 
@@ -269,9 +284,22 @@ those folders. One rule with `**/*.rs` makes it look everywhere.
 A `require` looks at every folder `dirs` matches that holds a file itself (a folder of folders doesn't count, nor
 does the top of the repository), and each must have `file` in it. With `up-to`, a folder above also counts, up to and
 including the nearest one named in `up-to`; a folder with no such name at or above it must have the file itself. A
-glob `x/**` doesn't match `x`, so name both, as above. It reads no file, only git's list. An `allow` entry excuses
+glob `x/**` doesn't match `x`, so name both, as above. Without `pattern`, it reads no file, only git's list. An `allow` entry excuses
 the folders its glob matches, and is a problem once none of them lacks the file, because they have it or are gone. A
 `require` whose `dirs` match no folder is an error.
+
+With `pattern`, the file must also hold a line that matches it, or for a list of patterns, a line for each. One that
+doesn't is one problem, at `path:1`, that names the patterns it has no match for. With `up-to`, the file read is the
+nearest one. For files that don't share one name, such as workflows or scripts, give `files` in place of `dirs` and
+`file`: then each file they match must hold it, `files` that match nothing are an error, and an `allow` entry has
+`files` too.
+
+- `tokens = "rust"` matches the file's tokens, as for a `forbid`, so an attribute may be wrapped, and one in a comment
+  doesn't count.
+- `excuse` lets a whole file through when any line matches it, or with `tokens`, any comment line. A note says how many
+  files it let through.
+- An `allow` entry is a problem once every file it covers has its match or is gone.
+- A `pattern` or `excuse` that matches an empty line would hold for about any file, so it is an error.
 
 A `mention` reads a document for each file `files` matches, and checks both ways: each file must be named in its
 document, and each name must be a file or a folder git lists. `{crate}` in `in` and `from` is the file's path up to
@@ -382,8 +410,8 @@ It fetches any address the files name, one inside your network too. [docs/lychee
 | Code | Meaning |
 | --- | --- |
 | 0 | Every rule holds (a note on stderr says which rules had nothing to compare or excuse) |
-| 1 | A rule is broken, an exception is out of date, a value isn't among those it must be in, a number moved the wrong way, a change added what may not grow, a folder lacks a required file, a document doesn't name a file or names one that is gone, or a boundary crate misses a lint |
-| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` or a `may = "not-grow"` without `--base`, `list --counts` with no rule to count for, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens` or `skip` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, `--external` with no rule that has `external` or without a working `curl`, an `external` with no link to check or a cache git doesn't ignore, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
+| 1 | A rule is broken, an exception is out of date, a value isn't among those it must be in, a number moved the wrong way, a change added what may not grow, a folder lacks a required file, a file lacks a required match, a document doesn't name a file or names one that is gone, or a boundary crate misses a lint |
+| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` or a `may = "not-grow"` without `--base`, `list --counts` with no rule to count for, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens` or `skip` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, `--external` with no rule that has `external` or without a working `curl`, an `external` with no link to check or a cache git doesn't ignore, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder or whose `files` match nothing, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
 
 ## Limits
 
