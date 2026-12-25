@@ -66,7 +66,7 @@ boundary = { lints = ["rust::unsafe_op_in_unsafe_fn", "clippy::undocumented_unsa
 [[forbid]]
 id = "unwrap"
 why = "use expect or ?"
-files = ["src/**/*.rs"]
+files = ["src/**/*.rs", "!src/gen/**"]      # `!`: left out, whatever is in it
 pattern = '\.unwrap\(\)'
 may = "not-grow"                            # old ones may stay, a change may not add one
 excuse = '// unwrap-ok: \w'                 # fine with this on the line or the line above
@@ -133,6 +133,18 @@ exist = { as = '^- `([^`]+\.rs)`', from = ["{crate}/src", "{crate}"] }   # ...bu
 
 Patterns are [regular expressions](https://docs.rs/regex/latest/regex/#syntax), matched a line at a time. In
 globs, `*` stops at `/` and `**` doesn't. It checks the files git tracks and new ones git doesn't ignore.
+
+A glob that starts with `!` in `files` or `dirs` leaves out what it matches, whatever the order of the list. Use it for
+what is not the rule's business, such as vendored or generated code: nothing there is checked, so it can't go out of date.
+Use `allow` for an exception with a reason, which must go once nothing needs it.
+
+- A `!glob` that matches nothing in the folders the other globs start in is a note, as it may be a typo. In `dirs` it
+  matches folders, as the other globs do.
+- What is left out is still there for the rest: a link may lead to it, and a `mention` document may name it. A `mention`
+  document whose files are all left out isn't read.
+- A list of only `!globs` is an error, and so is one that leaves nothing to check. A `forbid` with `boundary` can't have
+  any, or a crate could opt in unseen.
+- For a name that starts with `!`, write `\!`.
 
 A UTF-8 byte-order mark at the start of a file is no part of its first line, so `^` matches after it. To forbid the mark
 itself, use a `forbid` with `^\x{FEFF}` and without `tokens`.

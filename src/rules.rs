@@ -322,10 +322,10 @@ pub struct Scope {
     pub under: Vec<String>,
     /// A rule needs to know every file, to resolve the targets of links.
     all: bool,
-    globs: Vec<GlobSet>,
+    globs: Vec<Globs>,
     files: Vec<String>,
     /// Folders whose own files are in scope.
-    dirs: Vec<GlobSet>,
+    dirs: Vec<Globs>,
     /// Names of files in scope wherever they are.
     names: Vec<String>,
 }
@@ -372,7 +372,12 @@ impl Rules {
         let dirs = rules.require.iter().flat_map(|r| r.dirs.iter().chain(r.allow.iter().map(|a| &a.dirs)).map(|d| (&r.id, d)));
         let named = rules.mention.iter().flat_map(|r| r.files.iter().chain([&r.doc]).chain(r.from()).map(|f| (&r.id, f)));
         for (id, file) in files.chain(links).chain(dirs).chain(named).chain(rules.ratchet.iter().map(|r| (&r.id, &r.file))) {
-            ensure!(!file.split('/').any(|part| part == ".."), "{id}: `{file}` leads out of the folder being checked");
+            let path = file.strip_prefix('!').unwrap_or(file);
+            ensure!(!path.split('/').any(|part| part == ".."), "{id}: `{file}` leads out of the folder being checked");
+        }
+        for (id, key, globs) in rules.lists() {
+            ensure!(!globs.iter().any(|g| g == "!"), "{id}: `!` in `{key}` needs a glob after it");
+            ensure!(globs.is_empty() || included(globs).next().is_some(), "{id}: `{key}` only leaves out, so it names nothing to check");
         }
         if let Some(r) = rules.forbid.iter().find(|r| r.tokens.is_some() && r.unless.is_some()) {
             bail!("{}: `unless` excuses a line, and with `tokens` there are no lines (`excuse` reads the comments)", r.id);
@@ -399,6 +404,15 @@ impl Rules {
             r.config().with_context(|| format!("rule `{}`", r.id))?;
         }
         Ok(rules)
+    }
+
+    /// The lists of globs that may leave some out: the rule's id, the key and the globs.
+    fn lists(&self) -> impl Iterator<Item = (&str, &'static str, &[String])> {
+        let forbid = self.forbid.iter().map(|r| (r.id.as_str(), "files", r.files.as_slice()));
+        let link = self.link.iter().map(|r| (r.id.as_str(), "files", r.files.as_slice()));
+        let require = self.require.iter().map(|r| (r.id.as_str(), "dirs", r.dirs.as_slice()));
+        let mention = self.mention.iter().map(|r| (r.id.as_str(), "files", r.files.as_slice()));
+        forbid.chain(link).chain(require).chain(mention)
     }
 
     /// Every rule's id and reason.
@@ -429,12 +443,12 @@ impl Rules {
         let on = |id: &String| only.is_empty() || only.contains(id);
         let mut scope = Scope::default();
         for r in self.forbid.iter().filter(|r| on(&r.id)) {
-            scope.globs.push(globs(&r.files).with_context(|| format!("rule `{}`", r.id))?);
-            scope.under.extend(r.files.iter().map(|glob| folder(glob)));
+            scope.globs.push(Globs::new(&r.files).with_context(|| format!("rule `{}`", r.id))?);
+            scope.under.extend(included(&r.files).map(folder));
         }
         // A link may point anywhere, so a link rule needs every file's name, not only the Markdown ones'.
         for r in self.link.iter().filter(|r| on(&r.id)) {
-            scope.globs.push(globs(&r.files).with_context(|| format!("rule `{}`", r.id))?);
+            scope.globs.push(Globs::new(&r.files).with_context(|| format!("rule `{}`", r.id))?);
             scope.all = true;
             scope.under.push(String::new());
         }
@@ -445,9 +459,9 @@ impl Rules {
         }
         // The folders' own files, and the required file in the folders above them.
         for r in self.require.iter().filter(|r| on(&r.id)) {
-            scope.dirs.push(globs(&r.dirs).with_context(|| format!("rule `{}`", r.id))?);
+            scope.dirs.push(Globs::new(&r.dirs).with_context(|| format!("rule `{}`", r.id))?);
             scope.names.push(r.file.clone());
-            for glob in &r.dirs {
+            for glob in included(&r.dirs) {
                 // A folder above, up to a root the glob names, may hold the file.
                 let folder = folder(glob);
                 let parts: Vec<&str> = folder.split('/').collect();
@@ -457,7 +471,7 @@ impl Rules {
         }
         // A name may be any file, as a link's target may.
         for r in self.mention.iter().filter(|r| on(&r.id)) {
-            scope.globs.push(globs(&r.files).with_context(|| format!("rule `{}`", r.id))?);
+            scope.globs.push(Globs::new(&r.files).with_context(|| format!("rule `{}`", r.id))?);
             scope.all = true;
             scope.under.push(String::new());
         }
@@ -483,6 +497,13 @@ impl Rules {
         let read: &mut Read<'_> = &mut through;
         let on = |id: &String| only.is_empty() || only.contains(id);
         let mut out = Checked::default();
+        for (id, key, globs) in self.lists().filter(|(id, ..)| only.is_empty() || only.iter().any(|o| o == id)) {
+            let dirs = key == "dirs";
+            let what = if dirs { "folder that holds a file" } else { "file" };
+            for glob in idle(globs, dirs, tree).with_context(|| format!("rule `{id}`"))? {
+                out.notes.push(format!("[{id}] `{glob}` leaves out nothing: it matches no {what} where the rule looks"));
+            }
+        }
         for r in self.forbid.iter().filter(|r| on(&r.id)) {
             if r.may.is_none() {
                 r.check(paths, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
@@ -491,8 +512,10 @@ impl Rules {
         let growing: Vec<&Forbid> = self.forbid.iter().filter(|r| r.may.is_some() && on(&r.id)).collect();
         if let Some(first) = growing.first() {
             let base = need(&mut base).with_context(|| format!("rule `{}`", first.id))?;
-            let files = globs(growing.iter().flat_map(|r| &r.files))?;
-            let changes = (base.changes)(&|path| files.is_match(path)).with_context(|| format!("what changed since {}", base.rev))?;
+            // One by one: what one rule leaves out, another may look at.
+            let files = growing.iter().map(|r| Globs::new(&r.files)).collect::<anyhow::Result<Vec<_>>>()?;
+            let changes = (base.changes)(&|path| files.iter().any(|g| g.is_match(path)))
+                .with_context(|| format!("what changed since {}", base.rev))?;
             let now: HashSet<&str> = paths.iter().map(String::as_str).collect();
             for r in growing {
                 r.check_growth(paths, &now, &changes, base.rev, tree, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
@@ -516,12 +539,11 @@ impl Rules {
             r.check(read, base, &mut out).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.require.iter().filter(|r| on(&r.id)) {
-            let files =
-                real_files(paths, tree, &r.id, |p| split(p).1 == r.file, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
+            let files = r.files(paths, tree, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
             r.check(&files, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.mention.iter().filter(|r| on(&r.id)) {
-            let files = globs(&r.files).and_then(|g| real_files(paths, tree, &r.id, |p| g.is_match(p), &mut out.problems));
+            let files = Globs::new(&r.files).and_then(|g| real_files(paths, tree, &r.id, |p| g.is_match(p), &mut out.problems));
             let files = files.with_context(|| format!("rule `{}`", r.id))?;
             r.check(&files, tree, read, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
         }
@@ -645,7 +667,7 @@ impl Forbid {
         read: &mut Read<'_>,
         out: &mut Checked,
     ) -> anyhow::Result<()> {
-        let files = globs(&self.files)?;
+        let files = Globs::new(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
         let finder = self.finder()?;
         // A rule that looks at nothing would pass forever.
@@ -705,7 +727,7 @@ impl Forbid {
 
     /// The forbidden lines of each file that has some, outside the exceptions: the most first.
     fn count<'p>(&self, paths: &'p [String], tree: &Tree<'_>, read: &mut Read<'_>) -> anyhow::Result<Vec<(&'p str, usize)>> {
-        let files = globs(&self.files)?;
+        let files = Globs::new(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
         let finder = self.finder()?;
         let mut looked = false;
@@ -735,7 +757,7 @@ impl Forbid {
     }
 
     fn check(&self, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
-        let files = globs(&self.files)?;
+        let files = Globs::new(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
         let finder = self.finder()?;
         let (mut found, mut excused) = (false, 0);
@@ -785,6 +807,9 @@ impl Forbid {
         ensure!(self.tokens.is_none(), "a boundary rule reads Cargo.toml, so it can't use `tokens`");
         for need in ["**/*.rs", "**/Cargo.toml"] {
             ensure!(self.files.iter().any(|f| f.as_str() == need), "a boundary rule must read `{need}`");
+        }
+        if let Some(out) = self.files.iter().find(|f| f.starts_with('!')) {
+            bail!("a boundary rule reads every crate, so `files` can't leave out `{out}`");
         }
         let pattern = Regex::new(&self.pattern)?;
         ensure!(pattern.is_match("unsafe_code = \"allow\""), "`pattern` must match `unsafe_code`, or a crate could opt in unseen");
@@ -863,7 +888,7 @@ fn sets(doc: &toml::Value, tool: &str, name: &str) -> bool {
 
 impl Link {
     fn check(&self, paths: &[String], tree: &Tree<'_>, read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
-        let files = globs(&self.files)?;
+        let files = Globs::new(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
         let mut used = vec![false; self.allow.len()];
         let mut looked = false;
@@ -1020,8 +1045,23 @@ impl Ratchet {
 }
 
 impl Require {
+    /// The files among `paths`, without the symlinks that are no file. One in a folder `dirs` leaves out is not the rule's
+    /// business, so it is no problem and no error there; it just isn't the file for a folder below.
+    fn files(&self, paths: &[String], tree: &Tree<'_>, problems: &mut Vec<Problem>) -> anyhow::Result<Vec<String>> {
+        let dirs = Globs::new(&self.dirs)?;
+        let mut judged = Vec::with_capacity(paths.len());
+        for path in paths {
+            let (dir, name) = split(path);
+            if name == self.file && dirs.leaves_out(dir) && tree.is_symlink(path)? && !matches!(tree.why_not_file(path), Ok(None)) {
+                continue;
+            }
+            judged.push(path.clone());
+        }
+        real_files(&judged, tree, &self.id, |p| split(p).1 == self.file, problems)
+    }
+
     fn check(&self, paths: &[String], problems: &mut Vec<Problem>) -> anyhow::Result<()> {
-        let dirs = globs(&self.dirs)?;
+        let dirs = Globs::new(&self.dirs)?;
         let allow = globs(self.allow.iter().map(|a| &a.dirs))?;
         let mut held = std::collections::BTreeSet::new();
         let mut has = std::collections::BTreeSet::new();
@@ -1121,7 +1161,7 @@ impl Mention {
         ensure!(self.doc.matches(CRATE).count() < 2, "`in` may use `{CRATE}` once");
         let from_crate = self.from().any(|f| f.contains(CRATE));
         if self.doc.contains(CRATE) || from_crate {
-            for glob in &self.files {
+            for glob in included(&self.files) {
                 crate_parts(glob)?;
             }
         }
@@ -1131,13 +1171,13 @@ impl Mention {
         for rest in self.from().filter_map(|f| f.strip_prefix(CRATE)) {
             ensure!(rest.is_empty() || rest.starts_with('/'), "`from` must start with a whole `{CRATE}` folder");
         }
-        globs(&self.files)?;
+        Globs::new(&self.files)?;
         globs(self.allow.iter().map(|a| &a.files))?;
         Ok(())
     }
 
     /// The files each document must name, and the documents to read: those the files need, and every other one the
-    /// template finds, so a stale document is read too.
+    /// template finds, so a stale document is read too. One whose files are all left out is not the rule's business.
     fn documents<'p>(
         &self,
         paths: &'p [String],
@@ -1146,8 +1186,10 @@ impl Mention {
         let (before, after) = self.doc.split_once(CRATE).unwrap_or((&self.doc, ""));
         let mut wanted = Wanted::new();
         let mut doc_globs = Vec::new();
+        let mut left_out = std::collections::BTreeSet::new();
+        let files = Globs::new(&self.files)?;
         let mut looked = false;
-        for glob in &self.files {
+        for glob in included(&self.files) {
             let matcher = globs([glob])?;
             let mut parts = 0;
             if self.doc.contains(CRATE) {
@@ -1156,15 +1198,21 @@ impl Mention {
                 doc_globs.push(format!("{before}{}{after}", krate.join("/")));
             }
             for path in paths.iter().filter(|p| matcher.is_match(p)) {
-                looked = true;
                 let krate = path.split('/').take(parts).collect::<Vec<_>>().join("/");
-                wanted.entry(self.doc.replace(CRATE, &krate)).or_default().push(path);
+                let doc = self.doc.replace(CRATE, &krate);
+                if files.is_match(path) {
+                    looked = true;
+                    wanted.entry(doc).or_default().push(path);
+                } else if *path != doc {
+                    // A document often leaves out itself: that says nothing about the files it names.
+                    left_out.insert(doc);
+                }
             }
         }
         ensure!(looked, "`files` matches no file");
         let others = globs(&doc_globs)?;
         let mut docs: std::collections::BTreeSet<String> = wanted.keys().cloned().collect();
-        docs.extend(known.iter().filter(|p| others.is_match(p)).map(|p| (*p).to_owned()));
+        docs.extend(known.iter().filter(|p| others.is_match(p) && !left_out.contains(**p)).map(|p| (*p).to_owned()));
         Ok((wanted, docs))
     }
 
@@ -1348,6 +1396,59 @@ fn one_group(pattern: &str) -> anyhow::Result<Regex> {
 fn folder(glob: &str) -> String {
     let literal = glob.split('/').take_while(|part| !part.contains(['*', '?', '[', ']', '{', '}', '\\']));
     literal.collect::<Vec<_>>().join("/")
+}
+
+/// The globs of a `files` or `dirs` that name what to check, without those that leave some of it out (`!glob`).
+fn included(globs: &[String]) -> impl Iterator<Item = &str> {
+    globs.iter().map(String::as_str).filter(|g| !g.starts_with('!'))
+}
+
+/// The globs of a `files` or `dirs` that leave some out, without their `!`.
+fn excluded(globs: &[String]) -> impl Iterator<Item = &str> {
+    globs.iter().filter_map(|g| g.strip_prefix('!'))
+}
+
+/// What a `files` or `dirs` matches: a path one of its globs names and no `!glob` does, in whatever order they are.
+struct Globs {
+    names: GlobSet,
+    out: GlobSet,
+}
+
+impl Globs {
+    fn new(patterns: &[String]) -> anyhow::Result<Self> {
+        Ok(Self { names: globs(included(patterns))?, out: globs(excluded(patterns))? })
+    }
+
+    fn is_match(&self, path: &str) -> bool {
+        self.names.is_match(path) && !self.out.is_match(path)
+    }
+
+    fn leaves_out(&self, path: &str) -> bool {
+        self.out.is_match(path)
+    }
+}
+
+/// The `!glob`s that match nothing git lists in the folders the other globs start in, as written: most likely a typo.
+/// With `dirs`, they match the folders that hold a file. What other rules look at makes no difference.
+fn idle(patterns: &[String], dirs: bool, tree: &Tree<'_>) -> anyhow::Result<Vec<String>> {
+    let out: Vec<&str> = excluded(patterns).collect();
+    if out.is_empty() {
+        return Ok(Vec::new());
+    }
+    let set = globs(&out)?;
+    let under: Vec<String> = included(patterns).map(folder).collect();
+    let looks_at = |path: &str| {
+        under.iter().any(|f| f.is_empty() || path.strip_prefix(f.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+    };
+    let mut used = vec![false; out.len()];
+    tree.each(|path| {
+        if looks_at(path) {
+            for i in set.matches(if dirs { split(path).0 } else { path }) {
+                used[i] = true;
+            }
+        }
+    });
+    Ok(out.iter().zip(used).filter(|(_, used)| !used).map(|(glob, _)| format!("!{glob}")).collect())
 }
 
 /// `*` stops at `/`; `**` doesn't.
@@ -1810,6 +1911,7 @@ pattern = '\bunsafe\s*\{|\bunsafe_code\b'
             good.replace(r"\bunsafe_code\b", "nothing"),
             good.replace("boundary =", "tokens = \"rust\"\nboundary ="),
             good.replace("rust::unsafe_op_in_unsafe_fn", "no-colon"),
+            good.replace("\"**/*.rs\", ", "\"**/*.rs\", \"!vendor/**\", "),
             boundary(""),
         ]
         .into_iter()
@@ -2006,6 +2108,133 @@ pattern = '\bunsafe\s*\{|\bunsafe_code\b'
             assert!(Rules::parse(&bad).is_err(), "{bad}");
         }
         assert!(Rules::parse(&CRATE_MAP.replace("'crates/*/src/*.rs', ", "'crates/*/**/*.rs', ")).is_ok(), "`**` after the crate");
+    }
+
+    /// Problems and notes, without a base.
+    fn both(rules: &str, files: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
+        let got = run(rules, files, None).unwrap();
+        (got.problems.iter().map(ToString::to_string).collect(), got.notes)
+    }
+
+    #[test]
+    fn a_folder_left_out_is_never_stale() {
+        // In either order: what is left out stays out.
+        for files in ["['src/**/*.rs', '!src/gen/**']", "['!src/gen/**', 'src/**/*.rs']"] {
+            let rules = NO_SLEEP.replace("['src/**/*.rs']", files);
+            for text in ["sleep(1)", "fn f() {}"] {
+                let (problems, notes) = both(&rules, &[("src/a.rs", "sleep(1)"), ("src/gen/b.rs", text)]);
+                assert_eq!((problems, notes), (vec!["src/a.rs:1: [sleep] wait on the event".to_owned()], vec![]), "{files} {text}");
+                assert_eq!(both(&rules, &[("src/a.rs", ""), ("src/gen/b.rs", text)]), (vec![], vec![]), "{files} {text}");
+            }
+        }
+        let rules = NO_SLEEP.replace("['src/**/*.rs']", "['src/**/*.rs', '!src/gen/**']");
+        assert!(check(&rules, &[("src/gen/b.rs", "")]).is_err(), "nothing is left to check");
+        let allow = format!("{rules}allow = [{{ files = 'src/gen/**', why = 'old' }}]\n");
+        assert_eq!(check(&allow, &[("src/a.rs", ""), ("src/gen/b.rs", "sleep(1)")]).unwrap().len(), 1, "nothing there needs it");
+    }
+
+    #[test]
+    fn what_is_left_out_is_not_read() {
+        let rules = Rules::parse(&NO_SLEEP.replace("['src/**/*.rs']", "['src/**/*.rs', '!src/gen/**']")).unwrap();
+        let scope = rules.scope(&[]).unwrap();
+        assert_eq!(scope.under, ["src"]);
+        assert!(scope.has("src/a.rs") && !scope.has("src/gen/b.rs"));
+        let paths = ["src/a.rs".to_owned(), "src/gen/b.rs".to_owned()];
+        let tree = Tree::new(paths.iter().map(|p| (p.clone(), Entry::File)));
+        let mut read = |path: &str| {
+            assert_eq!(path, "src/a.rs");
+            Ok(String::new())
+        };
+        assert_eq!(rules.check(&[], &paths, &tree, &mut read, None).unwrap().problems, []);
+    }
+
+    #[test]
+    fn leaving_out_nothing_is_a_note() {
+        let rules = NO_SLEEP.replace("['src/**/*.rs']", "['src/**/*.rs', '!src/none/**', '!src/gen/**', '!lib/**']");
+        // `src/gen` has no Rust file, but it is there. `lib` is too, but not where the rule looks, whatever other rules read.
+        let files = [("src/a.rs", ""), ("src/gen/b.txt", ""), ("lib/c.rs", "")];
+        let (problems, notes) = both(&rules, &files);
+        assert_eq!(problems, [""; 0]);
+        assert_eq!(
+            notes,
+            [
+                "[sleep] `!src/none/**` leaves out nothing: it matches no file where the rule looks",
+                "[sleep] `!lib/**` leaves out nothing: it matches no file where the rule looks",
+            ]
+        );
+        let dirs = "[[require]]\nid = 'map'\nwhy = ''\ndirs = ['crates/*', '!crates/x', '!crates/b/*']\nfile = 'M'\n";
+        let (problems, notes) = both(dirs, &[("crates/a/M", ""), ("crates/b/f", ""), ("crates/x/f", "")]);
+        assert_eq!(problems, ["crates/b: [map] no M: "]);
+        assert_eq!(notes, ["[map] `!crates/b/*` leaves out nothing: it matches no folder that holds a file where the rule looks"]);
+    }
+
+    #[test]
+    fn growth_does_not_count_what_a_rule_leaves_out() {
+        let one = format!("{NO_SLEEP}may = 'not-grow'\n").replace("['src/**/*.rs']", "['src/**/*.rs', '!src/gen/**']");
+        let now = [("src/a.rs", ""), ("src/gen/b.rs", "sleep(1)")];
+        let was = [("src/a.rs", "x"), ("src/gen/b.rs", "")];
+        assert_eq!(run(&one, &now, Some(&was)).unwrap().problems, []);
+        // Another rule may look at just that.
+        let two = format!("{one}[[forbid]]\nid = 'gen'\nwhy = ''\nfiles = ['src/gen/*']\npattern = 'sleep'\nmay = 'not-grow'\n");
+        let got: Vec<String> = run(&two, &now, Some(&was)).unwrap().problems.iter().map(ToString::to_string).collect();
+        assert_eq!(got[0], "src/gen/b.rs:1: [gen] ");
+        assert_eq!(got.len(), 2, "{got:?}");
+    }
+
+    #[test]
+    fn a_link_rule_leaves_out_files_but_still_finds_them() {
+        let rules = "[[link]]\nid = 'l'\nwhy = ''\nfiles = ['**/*.md', '!site/**']\n";
+        let files = [("a.md", "[x](site/b.md#there)"), ("site/b.md", "# There\n[y](/gone)")];
+        assert_eq!(both(rules, &files).0, [""; 0]);
+    }
+
+    #[test]
+    fn a_mention_leaves_out_files_and_the_documents_of_nothing_else() {
+        let with = |out: &str| CRATE_MAP.replace("'crates/*/src/*/*.rs'", &format!("'crates/*/src/*/*.rs', {out}"));
+        let files = [
+            ("crates/a/MAP.md", "- `one.rs`\n"),
+            ("crates/a/src/one.rs", ""),
+            ("crates/a/src/gen.rs", ""),
+            ("crates/old/MAP.md", "- `gone.rs`\n"),
+            ("crates/old/src/x.rs", ""),
+        ];
+        assert_eq!(check(CRATE_MAP, &files).unwrap().len(), 3);
+        assert_eq!(check(&with("'!**/gen.rs', '!crates/old/**'"), &files).unwrap(), [""; 0]);
+        // A document that leaves out itself is still read when no file is left in its folder.
+        let own = "[[mention]]\nid = 'm'\nwhy = 'w'\nfiles = ['d/*/*', '!**/MAP.md']\nin = '{crate}/MAP.md'\nas = '`(.+)`'\n";
+        let files = [("d/a/MAP.md", "`f`"), ("d/a/f", ""), ("d/b/MAP.md", "`gone`")];
+        assert_eq!(check(own, &files).unwrap(), ["d/b/MAP.md:1: [m] `gone`: d/b/gone does not exist: w"]);
+    }
+
+    #[test]
+    fn a_require_does_not_judge_symlinks_in_folders_it_leaves_out() {
+        let run = |dirs: &str| {
+            let rules = format!("[[require]]\nid = 'r'\nwhy = 'w'\ndirs = {dirs}\nfile = 'M'\nup-to = ['v']\n");
+            let entries = [
+                ("a/M", Entry::File),
+                ("v/M", Entry::Symlink("gone".into())),
+                ("v/x/f", Entry::File),
+                ("v/y/M", Entry::Symlink("../../../out".into())),
+            ];
+            let paths: Vec<String> = entries.iter().map(|(p, _)| (*p).to_owned()).collect();
+            let tree = Tree::new(entries.into_iter().map(|(p, e)| (p.to_owned(), e)));
+            let mut read = |_: &str| -> anyhow::Result<String> { panic!("reads no file") };
+            let got = Rules::parse(&rules)?.check(&[], &paths, &tree, &mut read, None)?;
+            anyhow::Ok(got.problems.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert!(run("['**']").is_err(), "one leads out of the repository");
+        assert_eq!(run("['**', '!v', '!v/**']").unwrap(), [""; 0]);
+        assert_eq!(run("['**', '!v', '!v/y']").unwrap(), ["v/x: [r] no M or above it, up to v: w"], "it is no file for a folder below");
+    }
+
+    #[test]
+    fn a_list_that_only_leaves_out_is_an_error() {
+        let with = |files: &str| Rules::parse(&NO_SLEEP.replace("['src/**/*.rs']", files));
+        assert!(with(r"['\!a/*.rs', '!b']").is_ok(), "a name that starts with `!`");
+        for bad in ["['!src/gen/**']", "['src/**', '!']", "['src/**', '!../x']"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        assert!(Rules::parse(&PROVENANCE.replace("'**/testdata', '**/testdata/**'", "'!a'")).is_err());
     }
 
     #[test]
