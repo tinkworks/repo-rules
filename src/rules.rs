@@ -40,6 +40,8 @@ struct Forbid {
     pattern: String,
     /// A line that also matches this is fine.
     unless: Option<String>,
+    /// A line is also fine when it or the line above matches this: a reason in a comment. With `tokens`, only comments count.
+    excuse: Option<String>,
     /// Match the file's tokens instead of its lines.
     tokens: Option<Lexer>,
     #[serde(default)]
@@ -373,10 +375,11 @@ impl Rules {
             ensure!(!file.split('/').any(|part| part == ".."), "{id}: `{file}` leads out of the folder being checked");
         }
         if let Some(r) = rules.forbid.iter().find(|r| r.tokens.is_some() && r.unless.is_some()) {
-            bail!("{}: `unless` excuses a line, and with `tokens` there are no lines", r.id);
+            bail!("{}: `unless` excuses a line, and with `tokens` there are no lines (`excuse` reads the comments)", r.id);
         }
         for r in &rules.forbid {
             ensure!(r.may.is_none() || r.boundary.is_none(), "{}: `boundary` says who may use it, so it can't have `may`", r.id);
+            ensure!(r.excuse.is_none() || r.boundary.is_none(), "{}: `boundary` says who may use it, so it can't have `excuse`", r.id);
             r.boundary_config().with_context(|| format!("rule `{}`", r.id))?;
         }
         for a in &rules.agree {
@@ -550,46 +553,83 @@ fn real_files(
 struct Finder {
     pattern: Regex,
     unless: Option<Regex>,
+    excuse: Option<Regex>,
     tokens: Option<Lexer>,
 }
 
+/// What a [`Finder`] found in one file.
+#[derive(Default)]
+struct Sites {
+    /// The lines with forbidden text that nothing excuses.
+    lines: Vec<usize>,
+    /// How many lines `excuse` let through.
+    excused: usize,
+    /// Whether the pattern matched at all, excused lines too.
+    found: bool,
+}
+
 impl Finder {
-    /// The lines with forbidden text, and whether the pattern matched at all, excused lines too.
-    fn lines(&self, path: &str, text: &str) -> anyhow::Result<(Vec<usize>, bool)> {
-        let mut found = false;
-        let mut lines = Vec::new();
+    fn sites(&self, path: &str, text: &str) -> anyhow::Result<Sites> {
+        let mut sites = Sites::default();
         match self.tokens {
             None => {
+                let mut above = None;
                 for (n, raw) in (1..).zip(text.lines()) {
-                    let line = if n == 1 { raw.strip_prefix(BOM).unwrap_or(raw) } else { raw };
-                    // Line 1 also as it is in the file: a rule may forbid the byte-order mark itself.
-                    let matches = |p: &Regex| p.is_match(line) || (line.len() < raw.len() && p.is_match(raw));
-                    if !matches(&self.pattern) {
+                    let above = above.replace((n, raw));
+                    if !on_line(&self.pattern, n, raw) {
                         continue;
                     }
-                    found = true;
-                    if !self.unless.as_ref().is_some_and(matches) {
-                        lines.push(n);
+                    sites.found = true;
+                    if self.unless.as_ref().is_some_and(|u| on_line(u, n, raw)) {
+                        continue;
+                    }
+                    let near = [Some((n, raw)), above];
+                    if self.excuse.as_ref().is_some_and(|e| near.into_iter().flatten().any(|(n, raw)| on_line(e, n, raw))) {
+                        sites.excused += 1;
+                    } else {
+                        sites.lines.push(n);
                     }
                 }
             }
             Some(Lexer::Rust) => {
                 let tokens = Tokens::rust(text).with_context(|| format!("reading {path} as Rust tokens"))?;
-                lines.extend(self.pattern.find_iter(&tokens.text).map(|m| tokens.line(m.start())));
+                let mut lines: Vec<usize> = self.pattern.find_iter(&tokens.text).map(|m| tokens.line(m.start())).collect();
                 lines.dedup();
-                found = !lines.is_empty();
+                sites.found = !lines.is_empty();
+                if let Some(excuse) = &self.excuse {
+                    let all = lines.len();
+                    // Lines count from 1, so there is one before each, if only line 0, which has no comment.
+                    lines.retain(|&n| !tokens.comments_on(n - 1).chain(tokens.comments_on(n)).any(|c| excuse.is_match(c)));
+                    sites.excused = all - lines.len();
+                }
+                sites.lines = lines;
             }
         }
-        Ok((lines, found))
+        Ok(sites)
     }
+}
+
+/// Whether `p` matches line `n`. Line 1 also as it is in the file: a rule may forbid the byte-order mark itself.
+fn on_line(p: &Regex, n: usize, raw: &str) -> bool {
+    let line = if n == 1 { raw.strip_prefix(BOM).unwrap_or(raw) } else { raw };
+    p.is_match(line) || (line.len() < raw.len() && p.is_match(raw))
 }
 
 impl Forbid {
     fn finder(&self) -> anyhow::Result<Finder> {
         let unless = self.unless.as_deref().map(Regex::new).transpose()?;
+        let excuse = self.excuse.as_deref().map(Regex::new).transpose()?;
         // An empty pattern, say: it would excuse every line.
         ensure!(!unless.as_ref().is_some_and(|u| u.is_match("")), "`unless` matches an empty line");
-        Ok(Finder { pattern: Regex::new(&self.pattern)?, unless, tokens: self.tokens })
+        ensure!(!excuse.as_ref().is_some_and(|e| e.is_match("")), "`excuse` matches an empty line");
+        Ok(Finder { pattern: Regex::new(&self.pattern)?, unless, excuse, tokens: self.tokens })
+    }
+
+    /// Says how many sites `excuse` let through, so that they stay visible.
+    fn note_excused(&self, excused: usize, place: &str, out: &mut Checked) {
+        if excused > 0 {
+            out.notes.push(format!("[{}] `excuse` let {excused} line(s) through{place}", self.id));
+        }
     }
 
     /// With `may = "not-grow"`: the files a change touches have, together, no more forbidden lines than they had. `now` is
@@ -610,13 +650,13 @@ impl Forbid {
         let finder = self.finder()?;
         // A rule that looks at nothing would pass forever.
         ensure!(paths.iter().any(|p| files.is_match(p)), "`files` matches no file");
-        let (mut before, mut after) = (0, 0);
+        let (mut before, mut after, mut excused) = (0, 0, 0);
         let mut compared = false;
         let mut sites = Vec::new();
         for change in changes.iter().filter(|c| files.is_match(&c.path) && !allow.is_match(&c.path)) {
             let path = change.path.as_str();
             let was = match &change.was {
-                Some(text) => finder.lines(path, text).with_context(|| format!("{path} at {rev}"))?.0.len(),
+                Some(text) => finder.sites(path, text).with_context(|| format!("{path} at {rev}"))?.lines.len(),
                 None => 0,
             };
             before += was;
@@ -629,7 +669,8 @@ impl Forbid {
             if is_link || !now.contains(path) {
                 continue;
             }
-            let lines = finder.lines(path, &read(path)?)?.0;
+            let Sites { lines, excused: here, .. } = finder.sites(path, &read(path)?)?;
+            excused += here;
             after += lines.len();
             if lines.len() > was {
                 sites.extend(lines.into_iter().map(|n| format!("{path}:{n}")));
@@ -638,6 +679,7 @@ impl Forbid {
         if !compared {
             out.notes.push(format!("[{}] no file it counts in changed since {rev}, nothing was compared", self.id));
         }
+        self.note_excused(excused, " in the files that changed", out);
         if after > before {
             out.problems.extend(sites.into_iter().map(|at| Problem { at, id: self.id.clone(), message: self.why.clone() }));
             out.problems.push(Problem {
@@ -649,7 +691,7 @@ impl Forbid {
         for (i, a) in self.allow.iter().enumerate() {
             let mut used = false;
             for path in paths.iter().filter(|p| files.is_match(p) && allow.matches(p).contains(&i)) {
-                used = !finder.lines(path, &read(path)?)?.0.is_empty();
+                used = !finder.sites(path, &read(path)?)?.lines.is_empty();
                 if used {
                     break;
                 }
@@ -673,7 +715,7 @@ impl Forbid {
             if allow.is_match(path) || tree.is_symlink(path)? {
                 continue;
             }
-            let n = finder.lines(path, &read(path)?)?.0.len();
+            let n = finder.sites(path, &read(path)?)?.lines.len();
             if n > 0 {
                 counts.push((path.as_str(), n));
             }
@@ -696,16 +738,17 @@ impl Forbid {
         let files = globs(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
         let finder = self.finder()?;
-        let mut found = false;
+        let (mut found, mut excused) = (false, 0);
         let mut used = vec![false; self.allow.len()];
         let mut looked = false;
         for path in paths.iter().filter(|p| files.is_match(p)) {
             looked = true;
             let allowed = allow.matches(path);
             let text = read(path)?;
-            let (lines, matched) = finder.lines(path, &text)?;
-            found |= matched;
-            for n in lines {
+            let sites = finder.sites(path, &text)?;
+            found |= sites.found;
+            excused += sites.excused;
+            for n in sites.lines {
                 for &i in &allowed {
                     used[i] = true;
                 }
@@ -716,6 +759,7 @@ impl Forbid {
         }
         // A rule that looks at nothing would pass forever.
         ensure!(looked, "`files` matches no file");
+        self.note_excused(excused, "", out);
         // With `unless`, lines that match are expected, so none at all is worth saying.
         if self.unless.is_some() && !found {
             out.notes.push(format!("[{}] `{}` matches nothing, so `unless` was not needed", self.id, self.pattern));
@@ -1471,6 +1515,62 @@ mod tests {
         for bad in ["(", "", "x*"] {
             assert!(check(&rules.replace("version = \"=", bad), &[("a.toml", pinned)]).is_err(), "{bad:?}");
         }
+    }
+
+    /// The case the issue gives, with a comment that says why.
+    const UNWRAP: &str =
+        "[[forbid]]\nid = 'unwrap'\nwhy = 'use ?'\nfiles = ['src/**/*.rs']\npattern = '\\.unwrap\\(\\)'\nexcuse = 'unwrap-ok:'\n";
+
+    #[test]
+    fn a_comment_on_the_line_or_the_line_above_excuses_a_site() {
+        for tokens in ["", "tokens = 'rust'\n"] {
+            let rules = format!("{UNWRAP}{tokens}");
+            // The lines still reported, and the notes.
+            let got = |src: &str| {
+                let got = run(&rules, &[("src/a.rs", src)], None).unwrap();
+                (got.problems.into_iter().map(|p| p.at).collect::<Vec<_>>(), got.notes)
+            };
+            let one = vec!["[unwrap] `excuse` let 1 line(s) through".to_owned()];
+            assert_eq!(got("// unwrap-ok: a constant\nlet w = CONST.parse().unwrap();"), (vec![], one.clone()), "{tokens}");
+            assert_eq!(got("w.unwrap(); // unwrap-ok: a constant"), (vec![], one.clone()), "{tokens}");
+            assert_eq!(got("// unwrap-ok: a constant\r\nw.unwrap();\r\n\r\nx.unwrap();"), (vec!["src/a.rs:4".to_owned()], one), "{tokens}");
+            for far in
+                ["// unwrap-ok: a\n\nw.unwrap();", "// unwrap-ok: a\n// more\nw.unwrap();", "x();\ny();\nw.unwrap();\n// unwrap-ok: a"]
+            {
+                assert_eq!(got(far), (vec!["src/a.rs:3".to_owned()], vec![]), "{tokens}{far}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_tokens_only_a_comment_excuses_and_at_the_line_of_the_first_token() {
+        let rules = format!("{UNWRAP}tokens = 'rust'\n").replace("\\.unwrap", "parse\\(\\)\\.unwrap");
+        let found = |src: &str| check(&rules, &[("src/a.rs", src)]).unwrap().len();
+        assert_eq!(found("// unwrap-ok: a\nC.parse()\n    .unwrap();"), 0, "a call split over lines");
+        assert_eq!(found("C.parse()\n    .unwrap(); // unwrap-ok: a"), 1, "below the first token");
+        assert_eq!(found("/* why:\n unwrap-ok: a */\nC.parse().unwrap();"), 0, "the last line of a block comment");
+        assert_eq!(found("/* unwrap-ok: a\n */\nC.parse().unwrap();"), 1, "two lines up in a block comment");
+        assert_eq!(found("f(\"unwrap-ok:\");\nC.parse().unwrap();"), 1, "a string");
+    }
+
+    #[test]
+    fn an_excused_site_is_none_for_growth_and_allow() {
+        const EXCUSED: &str = "// ok: a\nsleep(1)";
+        let grow = |now, was| growth("excuse = 'ok:'\n", &[("src/a.rs", now)], &[("src/a.rs", was)]).unwrap();
+        let (problems, notes) = grow(EXCUSED, "");
+        assert_eq!((problems.len(), notes), (0, vec!["[sleep] `excuse` let 1 line(s) through in the files that changed".into()]));
+        assert_eq!(grow("sleep(1)", EXCUSED).0.len(), 2, "the excuse went away");
+        let rules = format!("{UNWRAP}allow = [{{ files = 'src/a.rs', why = 'old' }}]\n");
+        assert_eq!(check(&rules, &[("src/a.rs", "w.unwrap(); // unwrap-ok: a")]).unwrap().len(), 1, "`allow` is not needed");
+    }
+
+    #[test]
+    fn an_excuse_that_excuses_everything_is_an_error() {
+        for bad in ["(", "", "x*"] {
+            assert!(check(&UNWRAP.replace("unwrap-ok:", bad), &[("src/a.rs", "")]).is_err(), "{bad:?}");
+        }
+        assert!(Rules::parse(&boundary("'rust::x'")).is_ok());
+        assert!(Rules::parse(&format!("{}excuse = 'ok:'\n", boundary("'rust::x'"))).is_err(), "`boundary` says who may");
     }
 
     /// rust-build's rule, and the cases its compiled test `no_crate_embeds_files_from_outside_its_directory` catches.
