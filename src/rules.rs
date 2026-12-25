@@ -9,7 +9,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::links;
-use crate::sites::{External, Sites};
+use crate::sites::{self, External};
 use crate::tokens::Tokens;
 use crate::tree::{Found, Tree};
 
@@ -361,7 +361,7 @@ pub struct Checked {
     /// What was not compared.
     pub notes: Vec<String>,
     /// The links to other sites, of each rule that checks them. They were not visited: that takes a network.
-    pub sites: Vec<Sites>,
+    pub sites: Vec<sites::Sites>,
 }
 
 /// The base, or the error every rule that compares with it gives when there is none.
