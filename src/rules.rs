@@ -8,6 +8,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
 use serde::Deserialize;
 
+use crate::blocks::{self, Blocks};
 use crate::links;
 use crate::sites::{self, External};
 use crate::tokens::Tokens;
@@ -45,6 +46,8 @@ struct Forbid {
     excuse: Option<String>,
     /// Match the file's tokens instead of its lines.
     tokens: Option<Lexer>,
+    /// Match only the lines inside a Markdown file's fenced code blocks in these languages; `*` is any block.
+    code: Option<Vec<String>>,
     #[serde(default)]
     allow: Vec<Allow>,
     /// Each `allow` entry is one crate that may use what the pattern forbids, and sets these lints.
@@ -397,6 +400,7 @@ impl Rules {
         for r in &rules.forbid {
             ensure!(r.may.is_none() || r.boundary.is_none(), "{}: `boundary` says who may use it, so it can't have `may`", r.id);
             ensure!(r.excuse.is_none() || r.boundary.is_none(), "{}: `boundary` says who may use it, so it can't have `excuse`", r.id);
+            r.code_config().with_context(|| format!("rule `{}`", r.id))?;
             r.boundary_config().with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in &rules.link {
@@ -592,6 +596,7 @@ struct Finder {
     unless: Option<Regex>,
     excuse: Option<Regex>,
     tokens: Option<Lexer>,
+    code: Option<Vec<String>>,
 }
 
 /// What a [`Finder`] found in one file.
@@ -603,16 +608,44 @@ struct Sites {
     excused: usize,
     /// Whether the pattern matched at all, excused lines too.
     found: bool,
+    /// Whether there was anything to match: with `code`, a block in one of its languages.
+    looked: bool,
 }
 
 impl Finder {
     fn sites(&self, path: &str, text: &str) -> anyhow::Result<Sites> {
-        let mut sites = Sites::default();
+        let mut sites = Sites { looked: true, ..Sites::default() };
+        let blocks = self.code.as_ref().map(|languages| {
+            // Another format's text could have no block, and pass without a word.
+            let is_md = std::path::Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+            ensure!(is_md, "`code` reads Markdown, and {path} is not a `.md` file");
+            Ok(blocks::fenced(text, languages))
+        });
+        let mut code = match blocks.transpose()? {
+            Some(Blocks { any, lines }) => {
+                sites.looked = any;
+                Some(lines.into_iter().peekable())
+            }
+            None => None,
+        };
         match self.tokens {
             None => {
                 let mut above = None;
                 for (n, raw) in (1..).zip(text.lines()) {
                     let above = above.replace((n, raw));
+                    // `excuse` reads the file as it is, as a reason may be above the block's first line.
+                    let as_is = raw;
+                    let inside;
+                    let raw = match &mut code {
+                        None => raw,
+                        Some(code) => match code.next_if(|(line, _)| *line == n) {
+                            Some((_, line)) => {
+                                inside = line;
+                                &*inside
+                            }
+                            None => continue,
+                        },
+                    };
                     if !on_line(&self.pattern, n, raw) {
                         continue;
                     }
@@ -620,7 +653,7 @@ impl Finder {
                     if self.unless.as_ref().is_some_and(|u| on_line(u, n, raw)) {
                         continue;
                     }
-                    let near = [Some((n, raw)), above];
+                    let near = [Some((n, as_is)), above];
                     if self.excuse.as_ref().is_some_and(|e| near.into_iter().flatten().any(|(n, raw)| on_line(e, n, raw))) {
                         sites.excused += 1;
                     } else {
@@ -659,7 +692,19 @@ impl Forbid {
         // An empty pattern, say: it would excuse every line.
         ensure!(!unless.as_ref().is_some_and(|u| u.is_match("")), "`unless` matches an empty line");
         ensure!(!excuse.as_ref().is_some_and(|e| e.is_match("")), "`excuse` matches an empty line");
-        Ok(Finder { pattern: Regex::new(&self.pattern)?, unless, excuse, tokens: self.tokens })
+        Ok(Finder { pattern: Regex::new(&self.pattern)?, unless, excuse, tokens: self.tokens, code: self.code.clone() })
+    }
+
+    /// What `code` must be, checked once when the rules are read.
+    fn code_config(&self) -> anyhow::Result<()> {
+        let Some(code) = &self.code else { return Ok(()) };
+        ensure!(!code.is_empty(), "`code` needs a language, or `*` for any block");
+        if let Some(bad) = code.iter().find(|name| !blocks::is_language(name)) {
+            bail!("`{bad}` in `code` is no language: a block's is the first word after its fence");
+        }
+        ensure!(self.tokens.is_none(), "`code` reads Markdown and `tokens` reads Rust, so they can't be used together");
+        ensure!(self.boundary.is_none(), "a boundary rule reads Cargo.toml, so it can't use `code`");
+        Ok(())
     }
 
     /// Says how many sites `excuse` let through, so that they stay visible.
@@ -693,7 +738,11 @@ impl Forbid {
         for change in changes.iter().filter(|c| files.is_match(&c.path) && !allow.is_match(&c.path)) {
             let path = change.path.as_str();
             let was = match &change.was {
-                Some(text) => finder.sites(path, text).with_context(|| format!("{path} at {rev}"))?.lines.len(),
+                Some(text) => {
+                    let was = finder.sites(path, text).with_context(|| format!("{path} at {rev}"))?;
+                    compared |= was.looked;
+                    was.lines.len()
+                }
                 None => 0,
             };
             before += was;
@@ -702,11 +751,11 @@ impl Forbid {
                 // Its text is another file's, which has its own count.
                 out.notes.push(format!("[{}] {path} is a symlink, so nothing in it was counted", self.id));
             }
-            compared |= !is_link || change.was.is_some();
             if is_link || !now.contains(path) {
                 continue;
             }
-            let Sites { lines, excused: here, .. } = finder.sites(path, &read(path)?)?;
+            let Sites { lines, excused: here, looked, .. } = finder.sites(path, &read(path)?)?;
+            compared |= looked;
             excused += here;
             after += lines.len();
             if lines.len() > was {
@@ -777,13 +826,14 @@ impl Forbid {
         let finder = self.finder()?;
         let (mut found, mut excused) = (false, 0);
         let mut used = vec![false; self.allow.len()];
-        let mut looked = false;
+        let (mut looked, mut blocks) = (false, false);
         for path in paths.iter().filter(|p| files.is_match(p)) {
             looked = true;
             let allowed = allow.matches(path);
             let text = read(path)?;
             let sites = finder.sites(path, &text)?;
             found |= sites.found;
+            blocks |= sites.looked;
             excused += sites.excused;
             for n in sites.lines {
                 for &i in &allowed {
@@ -796,6 +846,7 @@ impl Forbid {
         }
         // A rule that looks at nothing would pass forever.
         ensure!(looked, "`files` matches no file");
+        ensure!(blocks, "no file has a fenced code block in a language `code` names");
         self.note_excused(excused, "", out);
         // With `unless`, lines that match are expected, so none at all is worth saying.
         if self.unless.is_some() && !found {
@@ -1686,6 +1737,62 @@ mod tests {
         assert_eq!(grow("sleep(1)", EXCUSED).0.len(), 2, "the excuse went away");
         let rules = format!("{UNWRAP}allow = [{{ files = 'src/a.rs', why = 'old' }}]\n");
         assert_eq!(check(&rules, &[("src/a.rs", "w.unwrap(); // unwrap-ok: a")]).unwrap().len(), 1, "`allow` is not needed");
+    }
+
+    /// The case issue #79 gives.
+    const DOC_SHELL: &str = "[[forbid]]\nid = 'doc-shell'\nwhy = 'one call into tools/'\nfiles = ['docs/**/*.md']\n\
+        pattern = '&&|\\|\\||;|\\$\\('\ncode = ['bash', 'sh']\n";
+    const DOC: &str = "# Guide\n\nRun `cd x && make` in prose.\n\n```bash\nmake build\ncd x && make\n```\n\n```rust\na && b;\n```\n";
+
+    #[test]
+    fn only_code_blocks_in_the_named_languages_are_matched() {
+        let doc = [("docs/a.md", DOC)];
+        assert_eq!(check(DOC_SHELL, &doc).unwrap(), ["docs/a.md:7: [doc-shell] one call into tools/"]);
+        let any = DOC_SHELL.replace("'bash', 'sh'", "'*'");
+        assert_eq!(check(&any, &doc).unwrap().len(), 2, "the Rust block too");
+        assert_eq!(check(&DOC_SHELL.replace("code = ['bash', 'sh']\n", ""), &doc).unwrap().len(), 3, "without `code`, prose too");
+    }
+
+    #[test]
+    fn the_other_keys_of_a_forbid_work_in_code_blocks() {
+        // What a line must be: a pattern for any line, and `unless` for the good ones, also in a list.
+        let must =
+            "[[forbid]]\nid = 'a'\nwhy = 'b'\nfiles = ['*.md']\npattern = '\\S'\nunless = '^(\\$ )?(make|scripts/)'\ncode = ['sh']\n";
+        let text = "prose\n\n1. x\n\n   ```sh\n   $ make a\n   scripts/b\n\n   cargo c\n   ```\n";
+        assert_eq!(check(must, &[("a.md", text)]).unwrap(), ["a.md:9: [a] b"]);
+
+        let allow = format!("{DOC_SHELL}allow = [{{ files = 'docs/a.md', why = 'old' }}]\n");
+        assert_eq!(check(&allow, &[("docs/a.md", DOC)]).unwrap(), [""; 0]);
+        let prose = [("docs/a.md", "a && b\n\n```sh\nmake\n```\n")];
+        assert_eq!(check(&allow, &prose).unwrap().len(), 1, "prose doesn't need the entry");
+
+        let excuse = format!("{DOC_SHELL}excuse = 'chain-ok:'\n");
+        let text = "```sh chain-ok: a\na && b\nc && d # chain-ok: e\nf\ng && h\n```\n";
+        assert_eq!(check(&excuse, &[("docs/a.md", text)]).unwrap(), ["docs/a.md:5: [doc-shell] one call into tools/"]);
+
+        let grow = format!("{DOC_SHELL}may = 'not-grow'\n");
+        let now = DOC.replace("make build", "a; b");
+        let got = |now: &str, was: &str| {
+            let got = run(&grow, &[("docs/a.md", now)], Some(&[("docs/a.md", was)])).unwrap();
+            (got.problems.len(), got.notes.len())
+        };
+        assert_eq!(got(&now, DOC), (3, 0), "both sites and the sums");
+        assert_eq!(got(&DOC.replace("in prose", "&& in; prose"), DOC), (0, 0));
+        assert_eq!(got("a && b", "a"), (0, 1), "no block, so nothing was compared");
+    }
+
+    #[test]
+    fn code_that_can_check_nothing_is_an_error() {
+        let none = check(DOC_SHELL, &[("docs/a.md", "a && b\n\n```rust\n```\n")]).unwrap_err();
+        assert!(format!("{none:#}").contains("no file has a fenced code block"), "{none:#}");
+        assert!(check(DOC_SHELL, &[("docs/a.md", "x"), ("docs/b.md", "```sh\n```\n")]).is_ok(), "one file has a block");
+        assert!(check(&DOC_SHELL.replace("*.md", "*"), &[("docs/a.rst", DOC)]).is_err(), "not Markdown");
+        for bad in ["", "''", "'sh '", "'sh,bash'"] {
+            assert!(Rules::parse(&DOC_SHELL.replace("'bash', 'sh'", bad)).is_err(), "{bad}");
+        }
+        assert!(Rules::parse(&format!("{DOC_SHELL}tokens = 'rust'\n")).is_err());
+        let rule = boundary("'rust::x'");
+        assert!(Rules::parse(&format!("{rule}code = ['sh']\n")).is_err());
     }
 
     #[test]

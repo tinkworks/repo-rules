@@ -72,6 +72,13 @@ pattern = '\.unwrap\(\)'
 may = "not-grow"                            # old ones may stay, a change may not add one
 excuse = '// unwrap-ok: \w'                 # fine with this on the line or the line above
 
+[[forbid]]
+id = "doc-shell"
+why = "a shell block in a doc is one call into tools/"
+files = ["docs/**/*.md"]
+pattern = '&&|\|\||;|\$\('
+code = ["bash", "sh", "console"]            # only inside Markdown code blocks in these languages
+
 [[link]]
 id = "links"
 why = "a relative link goes nowhere"
@@ -159,6 +166,19 @@ It is not a parser: it knows
 comments, strings and character literals, and a string or comment that doesn't end is exit 2. Paths are folded by
 their text, so `concat!` and symlinks are not followed. A string literal that spans lines keeps its newline.
 
+With `code`, a `forbid` matches only the lines inside a Markdown file's fenced code blocks (```` ``` ```` or `~~~`) in
+those languages, still a line at a time and reported at the file's own line. A block's language is the first word after
+its fence, up to a space or a comma, in any case: `Bash` and `bash,ignore` are `bash`. `code = ["*"]` is any fenced
+block, one without a language too. To say what a line must be, forbid every line `unless` it is that:
+`pattern = '\S'` with `unless = '^(\$ )?(make|scripts/)'`.
+
+- Blocks are read with the parser `link` uses, so one in a list or a quote counts, and `^` is where its code starts, after
+  the `>` or the indentation. One shown inside another block or an HTML comment is no block, and neither is indented code.
+- `excuse` sees the file's lines as they are, so for a block's first line the one above is the fence.
+- When no file has such a block, that is exit 2, as the languages may be misspelled. With `may = "not-grow"`, a note says
+  that nothing was compared when no changed file has one.
+- A file that is not `.md` is exit 2. `tokens` and `boundary` can't be used with it.
+
 With `excuse`, a `forbid` lets a line through when that line or the one above matches: `// unwrap-ok: <why>`, say. A
 comment two lines up excuses nothing, and one at the end of a line of code also counts for the line below it. With
 `tokens`, the line is the one the match is reported at, and `excuse` is matched against each comment there, a block
@@ -182,7 +202,7 @@ site that reached the base some other way fails nobody else's change.
 - A site may move between the files a change touches. A deleted file counts at the base, and a renamed one there under
   its old path, if `files` matches that and `allow` doesn't: what comes from outside the rule is new to it.
 - When none of the files it counts in changed, the rule holds and a note says that nothing was compared.
-- `unless`, `excuse`, `tokens` and `allow` work as without it; the files `allow` names are read each time, to
+- `unless`, `excuse`, `tokens`, `code` and `allow` work as without it; the files `allow` names are read each time, to
   tell when an entry is no longer needed. `boundary` can't be used with it.
 - A symlink is not counted, with a note when the change touches it: its text is another file's.
 - `repo-rules list --counts` reads the whole repository and prints each such rule's sites per file, the most first. At
@@ -370,7 +390,7 @@ It fetches any address the files name, one inside your network too. [docs/lychee
 | --- | --- |
 | 0 | Every rule holds (a note on stderr says which rules had nothing to compare or excuse) |
 | 1 | A rule is broken, an exception is out of date, a value isn't among those it must be in, a number moved the wrong way, a change added what may not grow, a folder lacks a required file, a document doesn't name a file or names one that is gone, or a boundary crate misses a lint |
-| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` or a `may = "not-grow"` without `--base`, `list --counts` with no rule to count for, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens` can't read, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, `--external` with no rule that has `external` or without a working `curl`, an `external` with no link to check or a cache git doesn't ignore, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
+| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` or a `may = "not-grow"` without `--base`, `list --counts` with no rule to count for, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens` or `code` can't read, a `code` whose languages no file has a block in, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, `--external` with no rule that has `external` or without a working `curl`, an `external` with no link to check or a cache git doesn't ignore, an `agree` place with no value or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
 
 ## Limits
 

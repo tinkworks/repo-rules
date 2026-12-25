@@ -7,6 +7,7 @@
 #![warn(missing_docs)]
 #![warn(clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
+mod blocks;
 mod links;
 mod rules;
 mod sites;
