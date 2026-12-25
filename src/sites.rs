@@ -516,6 +516,13 @@ impl Sites {
         self.external.cache.as_ref().map(|cache| cache.file.as_str())
     }
 
+    /// Drops the answers that are too old for the rule, or from the future. `now` is in seconds since 1970.
+    pub fn forget(&self, cache: &mut Cache, now: u64) {
+        if let Some(rule) = &self.external.cache {
+            cache.0.retain(|_, (_, at)| now.checked_sub(*at).is_some_and(|age| age < rule.max_age.0));
+        }
+    }
+
     /// Fetches every page once and says which links are broken. `now` is in seconds since 1970. The good answers
     /// replace what `cache` had, and those too old for the rule leave it.
     pub fn visit(&self, fetch: &Fetch<'_>, cache: &mut Cache, now: u64) -> anyhow::Result<Visited> {
@@ -534,8 +541,8 @@ impl Sites {
         let (urls, pages): (Vec<String>, Vec<Page>) =
             pages.into_iter().map(|(url, anchors)| (url.clone(), Page::new(url, anchors))).unzip();
         let verdicts = self.run(&pages, fetch)?;
-        if let Some(rule) = &self.external.cache {
-            cache.0.retain(|_, (_, at)| now.checked_sub(*at).is_some_and(|age| age < rule.max_age.0));
+        self.forget(cache, now);
+        if self.external.cache.is_some() {
             for ((url, page), verdict) in urls.iter().zip(&pages).zip(&verdicts) {
                 if verdict.broken.is_some() || !(200..300).contains(&verdict.status) {
                     continue;

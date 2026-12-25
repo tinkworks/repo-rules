@@ -259,9 +259,7 @@ pub(crate) fn ids(html: &str) -> BTreeSet<String> {
 /// Gives each attribute that has a value: where its tag starts, the tag's name, its own name, both in lowercase, and the value.
 fn tags(html: &str, mut each: impl FnMut(usize, &str, &str, String)) {
     // Blanked and not dropped, so that every place stays where it is.
-    let blank = |c: &regex::Captures<'_>| " ".repeat(c[0].len());
-    let html = COMMENT.replace_all(html, blank);
-    let html = SCRIPT.replace_all(&html, |c: &regex::Captures<'_>| {
+    let html = UNSEEN.replace_all(html, |c: &regex::Captures<'_>| {
         let open = c.get(1).or_else(|| c.get(2)).map_or("", |open| open.as_str());
         format!("{open}{}", " ".repeat(c[0].len() - open.len()))
     });
@@ -516,9 +514,11 @@ static EXPLICIT_NAME: LazyLock<Regex> =
 static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--(?:-?>|.*?(?:-->|\z))").expect("a valid pattern"));
 // A quoted attribute may hold a `>`.
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"</?[a-zA-Z](?:"[^"]*"|'[^']*'|[^>"'])*>"#).expect("a valid pattern"));
-// The text of a script or a style is no HTML. The opening tag stays: it may have a `src`.
-static SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)(<(?i-u:script)\b[^>]*>).*?</(?i-u:script)|(<(?i-u:style)\b[^>]*>).*?</(?i-u:style)").expect("a valid pattern")
+// A comment, or the text of a script or a style, which is no HTML. The opening tag stays: it may have a `src`. In one
+// pattern, so that whichever starts first hides the other: a script may hold `<!--`, and a comment `<script>`.
+static UNSEEN: LazyLock<Regex> = LazyLock::new(|| {
+    let raw = r"(?s)(<(?i-u:script)\b[^>]*>).*?</(?i-u:script)|(<(?i-u:style)\b[^>]*>).*?</(?i-u:style)";
+    Regex::new(&format!("(?:{})|(?:{raw})", COMMENT.as_str())).expect("a valid pattern")
 });
 static ATTRIBUTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"#).expect("a valid pattern"));
@@ -798,6 +798,14 @@ mod tests {
         assert_eq!(found("a.md", text, false, false), want);
         let code = ["7 https://code.com", "10 https://i.com/x", "11 https://j.com/${V}"];
         assert_eq!(found("a.md", text, false, true), [&want[..], &code].concat());
+    }
+
+    #[test]
+    fn a_script_and_a_comment_hide_what_starts_inside_them() {
+        let seen = |html| ids(html).into_iter().collect::<Vec<_>>();
+        assert_eq!(seen("<script>var a = \"<!--\";</script><p id=x>"), ["x"]);
+        assert_eq!(seen("<!-- <script> --><p id=x><script></script>"), ["x"]);
+        assert_eq!(seen("<script>'<p id=no>'</script><!-- <p id=no> --><p id=x>"), ["x"]);
     }
 
     #[test]

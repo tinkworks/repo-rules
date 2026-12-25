@@ -6,10 +6,11 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 
-use repo_rules::{Answer, Cache, Method, Request, Response};
+use repo_rules::{Answer, Cache, Method, Request, Response, Sites};
 
 /// The most that is read of a page to look for its anchors.
 const LONGEST_PAGE: u64 = 16 * 1024 * 1024;
@@ -52,6 +53,8 @@ pub(crate) fn fetch(request: &Request<'_>) -> anyhow::Result<Answer> {
             return Ok(Answer::Response(std::mem::take(response)));
         }
     }
+    // With headers past the limit there is more to come. curl would wait for it to be read, past its own `--max-time`.
+    drop(out);
     let mut said = String::new();
     curl.0.stderr.take().context("curl has no error output")?.read_to_string(&mut said).context("read curl's error")?;
     let status = curl.0.wait().context("wait for curl")?;
@@ -125,9 +128,14 @@ pub(crate) fn load(path: &Path) -> anyhow::Result<Cache> {
     }
 }
 
-/// Writes the good answers, with those another run wrote since [`load`].
-pub(crate) fn save(path: &Path, cache: &mut Cache) -> anyhow::Result<()> {
-    let mut write = || -> std::io::Result<()> {
+/// Seconds since 1970.
+pub(crate) fn now() -> anyhow::Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH).context("the clock is before 1970")?.as_secs())
+}
+
+/// Writes the good answers, with those another run wrote since [`load`], and without those too old for the rule.
+pub(crate) fn save(path: &Path, cache: &mut Cache, sites: &Sites) -> anyhow::Result<()> {
+    let mut write = || -> anyhow::Result<()> {
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)?;
         }
@@ -136,10 +144,13 @@ pub(crate) fn save(path: &Path, cache: &mut Cache) -> anyhow::Result<()> {
         let mut text = Vec::new();
         file.read_to_end(&mut text)?;
         cache.merge(&Cache::parse(&String::from_utf8_lossy(&text)));
+        // The time now, not when this run began: what another run wrote since is not from the future.
+        sites.forget(cache, now()?);
         // In place, as the lock is on this file. If it is cut short, the line that isn't whole doesn't count.
         file.rewind()?;
         file.set_len(0)?;
-        file.write_all(cache.text().as_bytes())
+        file.write_all(cache.text().as_bytes())?;
+        Ok(())
     };
     write().with_context(|| format!("write the cache {}", path.display()))
 }

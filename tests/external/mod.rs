@@ -193,6 +193,18 @@ fn a_site_that_never_answers_runs_out_of_time() {
 }
 
 #[test]
+fn headers_without_end_do_not_hang_the_check() {
+    // More than is read of the headers, less than curl refuses, and more after it than a pipe holds.
+    let long = format!("X-Long: {}\r\n", "x".repeat(90_000)).repeat(3);
+    let body = "x".repeat(5_000_000);
+    let site = Site::new(move |_, _| answer("200 OK", &long, &body));
+    let (tell, told) = channel();
+    thread::spawn(move || tell.send(check("external-long-headers", &site, "timeout = 5\nmax_retries = 0", &["/long"])));
+    let (code, out, err) = told.recv_timeout(Duration::from_secs(60)).expect("an end");
+    assert!(code == Some(1) && out.starts_with("a.md:1: [web] /long: "), "{out}{err}");
+}
+
+#[test]
 fn as_many_run_at_once_as_the_rule_says() {
     // Each request waits until `want` are there at once: with a lower limit the test would run out of time, and with a
     // higher one `most` would show it.
@@ -230,6 +242,13 @@ fn the_cache_spares_a_second_visit() {
     let (code, _, err) = run(&root, &["check", "--external"]);
     assert!(code == Some(1) && err.contains("1 page(s) fetched, 1 known from the cache"), "{err}");
     assert_eq!(site.asked().len(), 1, "a broken link is asked for each time");
+    // What is too old for the rule leaves the file, and what another rule or run wrote stays.
+    let file = root.join(".cache/links");
+    let kept = std::fs::read_to_string(&file).expect("read");
+    let recent = kept.replace("/ok\t", "/other\t");
+    std::fs::write(&file, format!("{kept}{recent}https://old.example/\t200\t1000\n")).expect("write");
+    run(&root, &["check", "--external"]);
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), format!("{kept}{recent}"));
     // In a commit, anyone could write that a link is good.
     std::fs::write(root.join(".gitignore"), "").expect("write");
     let (code, out, err) = run(&root, &["check", "--external"]);

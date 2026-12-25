@@ -7,7 +7,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread::{self, ScopedJoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -144,10 +143,9 @@ fn visit(root: &Path, sites: &Sites) -> anyhow::Result<Vec<Problem>> {
     });
     let file = file.transpose()?;
     let mut cache = file.as_deref().map(net::load).transpose()?.unwrap_or_default();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).context("the clock is before 1970")?.as_secs();
-    let visited = sites.visit(&net::fetch, &mut cache, now)?;
+    let visited = sites.visit(&net::fetch, &mut cache, net::now()?)?;
     if let Some(file) = &file {
-        net::save(file, &mut cache)?;
+        net::save(file, &mut cache, sites)?;
     }
     eprintln!("repo-rules: [{}] {} page(s) fetched, {} known from the cache", sites.id(), visited.fetched, visited.cached);
     Ok(visited.problems)
