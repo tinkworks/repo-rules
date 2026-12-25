@@ -12,7 +12,7 @@ at = [
 id = "pinned-actions"
 why = "pin actions to a full commit SHA"
 files = [".github/workflows/*.yml"]
-pattern = '\buses: '
+pattern = '^\s*(?:-\s+)?uses: '
 unless = '^[\s-]*uses: +["\x27]?(?:[^@\s]+@[0-9a-f]{40}\b|[.$]/)'
 
 [[forbid]]
