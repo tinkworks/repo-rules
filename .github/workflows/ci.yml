@@ -81,7 +81,7 @@ jobs:
     timeout-minutes: 10
     steps:
       # The code, the toolchain and the dependencies, at the same time. If only a cache fails, it warns and
-      # cargo gets what is missing. Dependabot can't update it: ci-setup's README says which commit to pin.
+      # cargo gets what is missing.
       - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         id: setup
         with:
