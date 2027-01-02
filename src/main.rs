@@ -11,7 +11,7 @@ use std::thread::{self, ScopedJoinHandle};
 use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 
-use repo_rules::{Base, Change, Entry, Found, Problem, Rules, Scope, Sites, Tree};
+use repo_rules::{Base, Change, Checked, Entry, Found, Rules, Scope, Sites, Tree, Visited};
 
 #[derive(Parser)]
 #[command(name = "repo-rules", version, about, after_help = "Exit codes: 0 clean, 1 a rule is broken, 2 can't check.")]
@@ -61,7 +61,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let path = cli.root.join(&cli.rules);
     let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let rules = Rules::parse(&text).with_context(|| format!("{}", path.display()))?;
+    let mut rules = Rules::parse(&text).with_context(|| format!("{}", path.display()))?;
     let (only, base_rev, external) = match cli.command {
         Cmd::List { counts: true } => return counts(&cli.root, &rules),
         Cmd::List { counts: false } => {
@@ -72,6 +72,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Cmd::Check { only, base, external } => (only, base, external),
     };
+    if !external {
+        rules.only_count_links();
+    }
     let known = rules.list().count();
     if let Some(id) = only.iter().find(|id| !rules.list().any(|(known, _)| known == id.as_str())) {
         bail!("no rule is called `{id}`: see `repo-rules list`");
@@ -112,30 +115,39 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         },
         base,
     )?;
+    found.notes_before(skipped.iter().map(|name| format!("{name} is a symlink to a folder, so no `files` pattern reads it")));
     ensure!(!external || !found.sites.is_empty(), "`--external`: no rule that was checked has `external`");
-    for sites in &found.sites {
+    for sites in std::mem::take(&mut found.sites) {
         if external {
-            found.problems.extend(visit(&cli.root, sites).with_context(|| format!("rule `{}`", sites.id()))?);
+            found.add(visit(&cli.root, &sites).with_context(|| format!("rule `{}`", sites.id()))?);
         } else {
-            found.notes.push(format!("[{}] {} link(s) to other sites were not fetched: `--external` does", sites.id(), sites.count()));
+            found.note(&format!("[{}] {} link(s) to other sites were not fetched: `--external` does", sites.id(), sites.count()));
         }
     }
+    let checked = if only.is_empty() { known } else { only.len() };
+    Ok(ExitCode::from(report(&found, checked, &mut std::io::stdout().lock(), &mut std::io::stderr().lock())?))
+}
+
+/// Writes what `checked` rules found, and how much of it is left out: problems to `out`, the rest to `err`. Gives the exit code.
+fn report(found: &Checked, checked: usize, out: &mut impl Write, err: &mut impl Write) -> anyhow::Result<u8> {
     for p in &found.problems {
-        println!("{p}");
-    }
-    for name in &skipped {
-        eprintln!("repo-rules: note: {name} is a symlink to a folder, so no `files` pattern reads it");
+        writeln!(out, "{p}")?;
     }
     for note in &found.notes {
-        eprintln!("repo-rules: note: {note}");
+        writeln!(err, "repo-rules: note: {note}")?;
     }
-    let checked = if only.is_empty() { known } else { only.len() };
-    eprintln!("repo-rules: {checked} rule(s), {} problem(s)", found.problems.len());
-    Ok(if found.problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
+    for (left_out, what) in [(found.notes_left_out, "note(s)"), (found.problems_left_out, "problem(s)")] {
+        if left_out > 0 {
+            writeln!(err, "repo-rules: {left_out} more {what} not shown: there are too many")?;
+        }
+    }
+    let problems = found.problems.len() + found.problems_left_out;
+    writeln!(err, "repo-rules: {checked} rule(s), {problems} problem(s)")?;
+    Ok(u8::from(problems > 0))
 }
 
 /// Fetches the links of a rule to other sites, and says which are broken.
-fn visit(root: &Path, sites: &Sites) -> anyhow::Result<Vec<Problem>> {
+fn visit(root: &Path, sites: &Sites) -> anyhow::Result<Visited> {
     let file = sites.cache_file().map(|file| {
         // A cache in a commit could say that any link is good. Git also refuses a path that leads through a symlink.
         ignored(root, file).with_context(|| format!("the cache `{file}` must be a file that git ignores: add it to .gitignore"))?;
@@ -148,7 +160,7 @@ fn visit(root: &Path, sites: &Sites) -> anyhow::Result<Vec<Problem>> {
         net::save(file, &mut cache, sites)?;
     }
     eprintln!("repo-rules: [{}] {} page(s) fetched, {} known from the cache", sites.id(), visited.fetched, visited.cached);
-    Ok(visited.problems)
+    Ok(visited)
 }
 
 /// Prints the rules, and under each that may not grow the lines it finds in each file, the most first.
@@ -475,6 +487,9 @@ fn listed(root: &Path, scope: &Scope) -> anyhow::Result<Listing> {
     listing(root, &pathspecs)
 }
 
+/// How many paths outside the scope git is asked about one by one. Starting git that often takes longer than listing everything.
+const ASKED: usize = 64;
+
 /// Whether the scope looks in every folder.
 fn everywhere(scope: &Scope) -> bool {
     scope.under.iter().any(String::is_empty)
@@ -493,7 +508,24 @@ fn tracked(
     // With no files in scope, a rule may still read one by name: the tree asks git about it.
     let ask = |root: &Path| {
         let root = root.to_path_buf();
-        move |path: &str| Ok(listing(&root, &[path])?.0)
+        // The way up to the top of the repository.
+        let top = if place.prefix.is_empty() { ".".to_owned() } else { vec![".."; place.prefix.len()].join("/") };
+        let (mut asked, mut all) = (0, false);
+        move |path: &str| {
+            if all {
+                return Ok(Vec::new());
+            }
+            asked += 1;
+            // Git starts for each question, so after that many it lists everything once, and nothing is left to ask. That fails
+            // on one file it can't take, which may be one that no rule names: then the questions go on one by one.
+            if asked == ASKED + 1
+                && let Ok((found, _)) = listing(&root, &[&top])
+            {
+                all = true;
+                return Ok(found);
+            }
+            Ok(listing(&root, &[path])?.0)
+        }
     };
     if scope.under.is_empty() {
         return Ok((Vec::new(), Tree::new([]).within(&prefix).asking(ask(root)), Vec::new()));
@@ -515,4 +547,29 @@ fn tracked(
         }
     }
     Ok((paths, tree, skipped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the command writes for three forbidden lines, of which some are left out, and its exit code.
+    fn reported(kept: usize, left_out: usize) -> (u8, String, String) {
+        let rules = Rules::parse("[[forbid]]\nid = 'x'\nwhy = 'no x'\nfiles = ['f']\npattern = 'x'\n").unwrap();
+        let tree = Tree::new([("f".to_owned(), Entry::File)]);
+        let mut found = rules.check(&[], &["f".to_owned()], &tree, &mut |_| Ok("x\n".repeat(kept) + "y"), None).unwrap();
+        found.problems_left_out = left_out;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = report(&found, 1, &mut out, &mut err).unwrap();
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn what_is_left_out_is_counted_and_fails() {
+        let (one, all) = ("f:1: [x] no x\n", "repo-rules: 1 rule(s), 3 problem(s)\n");
+        assert_eq!(reported(3, 0), (1, format!("{one}f:2: [x] no x\nf:3: [x] no x\n"), all.to_owned()));
+        assert_eq!(reported(1, 2), (1, one.to_owned(), format!("repo-rules: 2 more problem(s) not shown: there are too many\n{all}")));
+        assert_eq!(reported(0, 2).0, 1);
+        assert_eq!(reported(0, 0), (0, String::new(), "repo-rules: 1 rule(s), 0 problem(s)\n".to_owned()));
+    }
 }

@@ -5,6 +5,8 @@
 //! checked here: `sites.rs` has those.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -12,93 +14,108 @@ use anyhow::{Context, bail};
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 
+use crate::report::Quote;
 use crate::tree::{Found, Tree};
 
-/// One link that goes nowhere.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Broken {
-    /// The line the link is on, from 1.
-    pub(crate) line: usize,
-    /// The link as written.
-    pub(crate) link: String,
-    /// Why it is broken.
-    pub(crate) reason: String,
+/// Checks the relative links of one rule, file by file.
+pub(crate) struct Checker<'t, 'a> {
+    /// What the repository has, and where its symlinks lead.
+    tree: &'t Tree<'a>,
+    /// Whether mdBook's `## Title {#id}` names its heading `#id`.
+    heading_ids: bool,
+    /// Whether links in HTML count too.
+    html: bool,
+    /// The anchors of each file a link named one of, and the number of lines likewise: each is read once.
+    headings: BTreeMap<String, BTreeSet<String>>,
+    lines: BTreeMap<String, usize>,
 }
 
-/// Every relative link in the Markdown file `md` (whose text is `text`) that doesn't resolve.
-///
-/// `tree` is what the repository has, and where its symlinks lead; `read` gives any file's text, for the headings of a
-/// linked Markdown file. With `html`, links in HTML count too. With `heading_ids`, mdBook's `## Title {#id}` names its heading `#id`. A link that can't be told (it leads out of the
-/// repository, or into a submodule) is an error.
-pub(crate) fn broken(
-    md: &str,
-    text: &str,
-    tree: &Tree<'_>,
-    read: &mut (dyn FnMut(&str) -> anyhow::Result<String> + '_),
-    heading_ids: bool,
-    html: bool,
-) -> anyhow::Result<Vec<Broken>> {
-    let mut found = Vec::new();
-    let mut headings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (line, link) in links(md, text, html) {
-        if is_external(&link) {
-            continue;
-        }
-        let (target, anchor) = match link.split_once('#') {
-            Some((target, anchor)) => (target, Some(anchor)),
-            None => (link.as_str(), None),
-        };
-        // A query (`guide.md?plain=1`) is for the server: the file is the path before it.
-        let (target, query) = target.split_once('?').unwrap_or((target, ""));
-        let target = unquote(target);
-        let path = if let Some(from_root) = target.strip_prefix('/') {
-            normalize(from_root)
-        } else if target.is_empty() {
-            md.to_owned()
-        } else {
-            // A changelog fragment is folded into CHANGELOG.md at the root, so its links start there.
-            let base = if is_fragment(md) { "" } else { parent(md) };
-            if base.is_empty() { normalize(&target) } else { normalize(&format!("{base}/{target}")) }
-        };
-        let leads_to = match tree.target(&path)? {
-            Found::File(file) => Some(file),
-            Found::Dir(_) => None,
-            Found::Missing(why) => {
-                let reason = why.map_or_else(|| "no such file".to_owned(), |why| format!("no such file: {why}"));
-                found.push(Broken { line, link: link.clone(), reason });
-                continue;
-            }
-            Found::Loop(via) => {
-                found.push(Broken { line, link: link.clone(), reason: format!("no such file: {via} is a loop of symlinks") });
-                continue;
-            }
-            Found::Cant(why) => bail!("{md}:{line}: {link}: can't tell where it leads: {why}"),
-        };
-        // A bare `#` is the top of the page.
-        let Some(anchor) = anchor.filter(|anchor| !anchor.is_empty()) else { continue };
-        // A symlink named `guide` that leads to `g.md` has the headings of `g.md`.
-        let is_md = |p: &str| Path::new(p).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
-        if !leads_to.is_some_and(|file| is_md(&file) || is_md(&path)) {
-            continue;
-        }
-        // `?plain=1` shows the source, where GitHub numbers the lines: `#L10`, `#L10-L20`.
-        if query.split('&').any(|part| part == "plain=1") && LINES.is_match(anchor) {
-            let has = read(&path).with_context(|| format!("read {path} for its lines"))?.lines().count();
-            if let Some(n) = missing_line(anchor, has) {
-                found.push(Broken { line, link: link.clone(), reason: format!("no line {n} in {path}") });
-            }
-            continue;
-        }
-        if !headings.contains_key(&path) {
-            let text = read(&path).with_context(|| format!("read {path} for its headings"))?;
-            headings.insert(path.clone(), anchors(&text, heading_ids));
-        }
-        let want = lowercase(&unquote(anchor));
-        if !headings[&path].contains(&want) {
-            found.push(Broken { line, link: link.clone(), reason: format!("no heading #{anchor} in {path}") });
-        }
+impl<'t, 'a> Checker<'t, 'a> {
+    pub(crate) fn new(tree: &'t Tree<'a>, heading_ids: bool, html: bool) -> Self {
+        Self { tree, heading_ids, html, headings: BTreeMap::new(), lines: BTreeMap::new() }
     }
-    Ok(found)
+
+    /// Gives `broken` every relative link in the Markdown file `md` (whose text is `text`) that doesn't resolve: its line, and
+    /// the link as written with why it is broken.
+    ///
+    /// `read` gives any file's text, for the headings of a linked Markdown file. A link that can't be told (it leads out of the
+    /// repository, or into a submodule) is an error.
+    pub(crate) fn file(
+        &mut self,
+        md: &str,
+        text: &str,
+        read: &mut (dyn FnMut(&str) -> anyhow::Result<String> + '_),
+        broken: &mut dyn FnMut(usize, fmt::Arguments<'_>),
+    ) -> anyhow::Result<()> {
+        for (line, link) in links(md, text, self.html) {
+            let shown = Quote(&link);
+            if is_external(&link) {
+                continue;
+            }
+            let (target, anchor) = match link.split_once('#') {
+                Some((target, anchor)) => (target, Some(anchor)),
+                None => (link.as_str(), None),
+            };
+            // A query (`guide.md?plain=1`) is for the server: the file is the path before it.
+            let (target, query) = target.split_once('?').unwrap_or((target, ""));
+            let target = unquote(target);
+            let path = if let Some(from_root) = target.strip_prefix('/') {
+                normalize(from_root)
+            } else if target.is_empty() {
+                md.to_owned()
+            } else {
+                // A changelog fragment is folded into CHANGELOG.md at the root, so its links start there.
+                let base = if is_fragment(md) { "" } else { parent(md) };
+                if base.is_empty() { normalize(&target) } else { normalize(&format!("{base}/{target}")) }
+            };
+            let leads_to = match self.tree.target(&path)? {
+                Found::File(file) => Some(file),
+                Found::Dir(_) => None,
+                Found::Missing(why) => {
+                    match why {
+                        None => broken(line, format_args!("{shown}: no such file")),
+                        Some(why) => broken(line, format_args!("{shown}: no such file: {why}")),
+                    }
+                    continue;
+                }
+                Found::Loop(via) => {
+                    broken(line, format_args!("{shown}: no such file: {via} is a loop of symlinks"));
+                    continue;
+                }
+                Found::Long(why) => {
+                    broken(line, format_args!("{shown}: no such file: {why}"));
+                    continue;
+                }
+                Found::Cant(why) => bail!("{md}:{line}: {shown}: can't tell where it leads: {why}"),
+            };
+            // A bare `#` is the top of the page.
+            let Some(anchor) = anchor.filter(|anchor| !anchor.is_empty()) else { continue };
+            // A symlink named `guide` that leads to `g.md` has the headings of `g.md`.
+            let is_md = |p: &str| Path::new(p).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+            let Some(file) = leads_to.filter(|file| is_md(file) || is_md(&path)) else { continue };
+            // `?plain=1` shows the source, where GitHub numbers the lines: `#L10`, `#L10-L20`.
+            if query.split('&').any(|part| part == "plain=1") && LINES.is_match(anchor) {
+                let has = match self.lines.get(&file) {
+                    Some(has) => *has,
+                    None => read(&path).with_context(|| format!("read {path} for its lines"))?.lines().count(),
+                };
+                self.lines.insert(file, has);
+                if let Some(n) = missing_line(anchor, has) {
+                    broken(line, format_args!("{shown}: no line {} in {path}", Quote(n)));
+                }
+                continue;
+            }
+            if !self.headings.contains_key(&file) {
+                let text = read(&path).with_context(|| format!("read {path} for its headings"))?;
+                self.headings.insert(file.clone(), anchors(&text, self.heading_ids));
+            }
+            let want = lowercase(&unquote(anchor));
+            if !self.headings[&file].contains(&want) {
+                broken(line, format_args!("{shown}: no heading #{} in {path}", Quote(anchor)));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The line an anchor such as `#L10` or `#L10-L20` names that a file of `has` lines doesn't have.
@@ -181,8 +198,13 @@ fn written(text: &str, code: bool) -> Vec<(usize, String)> {
             }
             continue;
         }
-        if let Some((line, run)) = run.take() {
-            found.extend(urls(&run, block).map(|(at, url)| (line + run[..at].matches('\n').count(), url)));
+        if let Some((mut line, run)) = run.take() {
+            let mut from = 0;
+            for (at, url) in urls(&run, block) {
+                line += run[from..at].matches('\n').count();
+                from = at;
+                found.push((line, url));
+            }
         }
         match event {
             Event::Start(Tag::Link { link_type, dest_url, .. }) => {
@@ -214,16 +236,22 @@ fn urls(text: &str, code: bool) -> impl Iterator<Item = (usize, String)> {
         if code {
             url = url.split(['\'', '\\']).next().unwrap_or_default();
         }
+        // How many more of each bracket close than open, counted once for the whole URL.
+        let spare = |open: char, close: char| url.matches(close).count().saturating_sub(url.matches(open).count());
+        let mut spare = [spare('(', ')'), spare('[', ']'), spare('{', '}')];
         while let Some(last) = url.chars().last() {
-            let open = match last {
-                ')' => '(',
-                ']' => '[',
-                '}' => '{',
-                '?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '~' | '\'' => '\0',
+            let kind = match last {
+                ')' => 0,
+                ']' => 1,
+                '}' => 2,
+                '?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '~' | '\'' => 3,
                 _ => break,
             };
-            if open != '\0' && url.matches(open).count() >= url.matches(last).count() {
-                break;
+            if let Some(spare) = spare.get_mut(kind) {
+                if *spare == 0 {
+                    break;
+                }
+                *spare -= 1;
             }
             url = &url[..url.len() - last.len_utf8()];
         }
@@ -258,20 +286,109 @@ pub(crate) fn ids(html: &str) -> BTreeSet<String> {
 
 /// Gives each attribute that has a value: where its tag starts, the tag's name, its own name, both in lowercase, and the value.
 fn tags(html: &str, mut each: impl FnMut(usize, &str, &str, String)) {
-    // Blanked and not dropped, so that every place stays where it is.
-    let html = UNSEEN.replace_all(html, |c: &regex::Captures<'_>| {
-        let open = c.get(1).or_else(|| c.get(2)).map_or("", |open| open.as_str());
-        format!("{open}{}", " ".repeat(c[0].len() - open.len()))
-    });
-    for found in TAG.find_iter(&html).filter(|tag| !tag.as_str().starts_with("</")) {
-        let inner = &found.as_str()[1..found.len() - 1];
+    let html = seen(html);
+    for found in Tags::of(&html).filter(|tag| !html[tag.start..].starts_with("</")) {
+        let inner = &html[found.start + 1..found.end - 1];
         let (tag, rest) = inner.split_at(inner.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(inner.len()));
         let tag = tag.to_ascii_lowercase();
         for a in ATTRIBUTE.captures_iter(rest) {
             if let Some(value) = a.get(2).or_else(|| a.get(3)).or_else(|| a.get(4)) {
-                each(found.start(), &tag, &a[1].to_ascii_lowercase(), unescape(value.as_str()));
+                each(found.start, &tag, &a[1].to_ascii_lowercase(), unescape(value.as_str()));
             }
         }
+    }
+}
+
+/// `html` with each comment blanked, and the text of each script and style, which is no HTML. The opening tag stays: it may
+/// have a `src`. Whichever starts first hides the other: a script may hold `<!--`, and a comment `<script>`. Blanked and not
+/// dropped, so that every place stays where it is.
+fn seen(html: &str) -> String {
+    let mut seen = String::with_capacity(html.len());
+    // Whether there may still be an end tag of a script, and of a style: one that isn't found is not looked for again.
+    let mut ends = [true; 2];
+    let mut at = 0;
+    while let Some(c) = HIDES.captures_at(html, at) {
+        let whole = c.get_match();
+        at = whole.end();
+        let hidden = if let Some(kind) = (1..=2).find(|kind| c.get(*kind).is_some()).map(|group| group - 1) {
+            if !ends[kind] {
+                continue;
+            }
+            let text = html[at..].find('>').map(|end| at + end + 1);
+            let hidden = text.and_then(|text| Some(text..RAW_END[kind].find_at(html, text)?.end()));
+            ends[kind] = hidden.is_some();
+            hidden
+        } else {
+            COMMENT.find_at(html, whole.start()).map(|comment| comment.range())
+        };
+        if let Some(hidden) = hidden {
+            at = hidden.end;
+            seen.push_str(&html[seen.len()..hidden.start]);
+            seen.extend(std::iter::repeat_n(' ', hidden.len()));
+        }
+    }
+    seen.push_str(&html[seen.len()..]);
+    seen
+}
+
+/// Where each tag of a piece of HTML is, in order: from its `<` to the first `>` that is in no quotes. One that has no such
+/// end is no tag.
+struct Tags<'h> {
+    html: &'h str,
+    at: usize,
+    /// For each byte, the states ([`Tags::end`]) from which no end follows. Empty until a tag has none.
+    endless: Vec<u8>,
+}
+
+impl<'h> Tags<'h> {
+    fn of(html: &'h str) -> Self {
+        Self { html, at: 0, endless: Vec::new() }
+    }
+
+    /// The end of the tag whose name has started before `from`.
+    fn end(&mut self, from: usize) -> Option<usize> {
+        // In no quotes, in double ones, or in single ones: a bit each.
+        const NONE: u8 = 1;
+        const DOUBLE: u8 = 2;
+        const SINGLE: u8 = 4;
+        let after = |state, byte| match (state, byte) {
+            (NONE, b'"') => DOUBLE,
+            (NONE, b'\'') => SINGLE,
+            (DOUBLE, b'"') | (SINGLE, b'\'') => NONE,
+            _ => state,
+        };
+        let bytes = self.html.as_bytes();
+        let (mut at, mut state) = (from, NONE);
+        while at < bytes.len() && self.endless.get(at).is_none_or(|endless| endless & state == 0) {
+            if state == NONE && bytes[at] == b'>' {
+                return Some(at + 1);
+            }
+            state = after(state, bytes[at]);
+            at += 1;
+        }
+        // The same way again, to remember it: each byte is passed at most once in each state.
+        self.endless.resize(bytes.len(), 0);
+        state = NONE;
+        for (byte, endless) in bytes[from..at].iter().zip(&mut self.endless[from..at]) {
+            *endless |= state;
+            state = after(state, *byte);
+        }
+        None
+    }
+}
+
+impl Iterator for Tags<'_> {
+    type Item = Range<usize>;
+
+    fn next(&mut self) -> Option<Range<usize>> {
+        while let Some(start) = TAG_START.find_at(self.html, self.at) {
+            self.at = start.end();
+            if let Some(end) = self.end(start.end()) {
+                self.at = end;
+                return Some(start.start()..end);
+            }
+        }
+        None
     }
 }
 
@@ -348,8 +465,8 @@ struct Anchors {
     id: Option<String>,
     /// How many images the text is in.
     images: usize,
-    /// The footnotes, in the order they are first referred to: GitHub shows a reference as the footnote's number.
-    footnotes: Vec<String>,
+    /// The footnotes' numbers, in the order they are first referred to: GitHub shows a reference as that.
+    footnotes: BTreeMap<String, usize>,
 }
 
 impl Anchors {
@@ -363,11 +480,9 @@ impl Anchors {
 
     fn footnote(&mut self, label: &str) {
         let label = lowercase(label);
-        let at = self.footnotes.iter().position(|known| *known == label).unwrap_or_else(|| {
-            self.footnotes.push(label);
-            self.footnotes.len() - 1
-        });
-        self.text(&(at + 1).to_string());
+        let next = self.footnotes.len() + 1;
+        let number = *self.footnotes.entry(label).or_insert(next);
+        self.text(&number.to_string());
     }
 
     fn end_heading(&mut self) {
@@ -381,10 +496,10 @@ impl Anchors {
     fn html(&mut self, html: &str) {
         let html = COMMENT.replace_all(html, "");
         let mut from = 0;
-        for tag in TAG.find_iter(&html) {
-            self.html_text(&html[from..tag.start()]);
-            from = tag.end();
-            let tag = lowercase(tag.as_str());
+        for tag in Tags::of(&html) {
+            self.html_text(&html[from..tag.start]);
+            from = tag.end;
+            let tag = lowercase(&html[tag]);
             for capture in EXPLICIT_ID.captures_iter(&tag).chain(EXPLICIT_NAME.captures_iter(&tag)) {
                 if let Some(id) = capture.get(1).or_else(|| capture.get(2)) {
                     self.found.insert(id.as_str().to_owned());
@@ -514,14 +629,11 @@ static EXPLICIT_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"<a\s(?:[^>]*\s)?name\s*=\s*(?:["']([^"']+)["']|([^\s"'=<>`]+))"#).expect("a valid pattern"));
 // What a browser takes for a comment, up to the end if nothing closes it.
 static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--(?:-?>|.*?(?:-->|\z))").expect("a valid pattern"));
-// A quoted attribute may hold a `>`.
-static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"</?[a-zA-Z](?:"[^"]*"|'[^']*'|[^>"'])*>"#).expect("a valid pattern"));
-// A comment, or the text of a script or a style, which is no HTML. The opening tag stays: it may have a `src`. In one
-// pattern, so that whichever starts first hides the other: a script may hold `<!--`, and a comment `<script>`.
-static UNSEEN: LazyLock<Regex> = LazyLock::new(|| {
-    let raw = r"(?s)(<(?i-u:script)\b[^>]*>).*?</(?i-u:script)|(<(?i-u:style)\b[^>]*>).*?</(?i-u:style)";
-    Regex::new(&format!("(?:{})|(?:{raw})", COMMENT.as_str())).expect("a valid pattern")
-});
+static TAG_START: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"</?[a-zA-Z]").expect("a valid pattern"));
+// What starts a part that is no HTML: a comment, a script or a style.
+static HIDES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<!--|<(?:((?i-u:script))|((?i-u:style)))\b").expect("a valid pattern"));
+static RAW_END: LazyLock<[Regex; 2]> =
+    LazyLock::new(|| ["script", "style"].map(|name| Regex::new(&format!("</(?i-u:{name})")).expect("a valid pattern")));
 static ATTRIBUTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`][^\s"'<>`]*)))?"#).expect("a valid pattern"));
 static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\b[hH][tT][tT][pP][sS]?://[^\s<>"`]+"#).expect("a valid pattern"));
@@ -548,11 +660,11 @@ mod tests {
         let tree = Tree::new(files.iter().map(|(path, _)| ((*path).to_owned(), crate::tree::Entry::File)));
         let mut read =
             |path: &str| files.iter().find(|(p, _)| *p == path).map(|(_, text)| (*text).to_owned()).with_context(|| format!("no {path}"));
+        let mut checker = Checker::new(&tree, heading_ids, false);
         let mut found = Vec::new();
         for (path, text) in files.iter().filter(|(path, _)| Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"))) {
-            for b in broken(path, text, &tree, &mut read, heading_ids, false).expect("checked") {
-                found.push(format!("{path}:{}: {}: {}", b.line, b.link, b.reason));
-            }
+            let mut report = |line, what: fmt::Arguments<'_>| found.push(format!("{path}:{line}: {what}"));
+            checker.file(path, text, &mut read, &mut report).expect("checked");
         }
         found
     }
@@ -819,6 +931,44 @@ mod tests {
         assert_eq!(seen("<script>'<p id=no>'</script><!-- <p id=no> --><p id=x>"), ["x"]);
     }
 
+    /// Every text of up to `most` of the `pieces`.
+    fn texts(pieces: &[&str], most: usize) -> Vec<String> {
+        let mut all = vec![String::new()];
+        let mut from = 0;
+        for _ in 0..most {
+            let longer: Vec<String> =
+                all[from..].iter().flat_map(|text| pieces.iter().map(move |piece| format!("{text}{piece}"))).collect();
+            from = all.len();
+            all.extend(longer);
+        }
+        all
+    }
+
+    /// What [`Tags`] and [`seen`] find, said as patterns.
+    #[test]
+    fn tags_and_hidden_parts_are_what_the_patterns_say() {
+        let tag = Regex::new(r#"</?[a-zA-Z](?:"[^"]*"|'[^']*'|[^>"'])*>"#).unwrap();
+        for text in texts(&["<a ", "</b", ">", "\"", "'", "é"], 5) {
+            assert_eq!(Tags::of(&text).collect::<Vec<_>>(), tag.find_iter(&text).map(|m| m.range()).collect::<Vec<_>>(), "{text}");
+        }
+        let raw = r"(?s)(<(?i-u:script)\b[^>]*>).*?</(?i-u:script)|(<(?i-u:style)\b[^>]*>).*?</(?i-u:style)";
+        let hidden = Regex::new(&format!("(?:{})|(?:{raw})", COMMENT.as_str())).unwrap();
+        for text in texts(&["<!--", "-->", "<script", "</SCRIPT", "<Style", "</style", ">", "é"], 4) {
+            let want = hidden.replace_all(&text, |c: &regex::Captures<'_>| {
+                let open = c.get(1).or_else(|| c.get(2)).map_or("", |open| open.as_str());
+                format!("{open}{}", " ".repeat(c[0].len() - open.len()))
+            });
+            assert_eq!(seen(&text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn each_url_in_a_block_has_its_own_line() {
+        let text = "a\n\n```\nhttps://a.com https://b.com\n\nhttps://c.com\n```\n\nhttps://d.com\nx https://e.com\n";
+        let want = ["4 https://a.com", "4 https://b.com", "6 https://c.com", "9 https://d.com", "10 https://e.com"];
+        assert_eq!(found("a.md", text, false, true), want);
+    }
+
     #[test]
     fn links_in_html_count_when_asked() {
         let text = "<p>\n  <a title=\" href='no' \"\n    href='https://a.com/?x&amp;y'>a</a>\n<!-- <a href=\"https://no.com\"> --></p>\n\n\
@@ -833,8 +983,43 @@ mod tests {
         let files = [("docs/a.md", "<a href=\"b.md#b\">b</a>\n\n<img src=\"no.png\">\n"), ("docs/b.md", "# B\n")];
         let tree = Tree::new(files.iter().map(|(path, _)| ((*path).to_owned(), crate::tree::Entry::File)));
         let mut read = |_: &str| Ok("# B\n".to_owned());
-        let mut broken = |html| broken(files[0].0, files[0].1, &tree, &mut read, false, html).expect("checked");
-        assert_eq!(broken(true), [Broken { line: 3, link: "no.png".to_owned(), reason: "no such file".to_owned() }]);
-        assert_eq!(broken(false), []);
+        let mut broken = |html| {
+            let mut found = Vec::new();
+            let mut report = |line, what: fmt::Arguments<'_>| found.push(format!("{line}: {what}"));
+            Checker::new(&tree, false, html).file(files[0].0, files[0].1, &mut read, &mut report).expect("checked");
+            found
+        };
+        assert_eq!(broken(true), ["3: no.png: no such file"]);
+        assert_eq!(broken(false), [""; 0]);
+    }
+
+    #[test]
+    fn a_bracket_at_the_end_of_a_url_is_its_own_if_it_opens_there() {
+        for (text, want) in [
+            ("https://a.com/x_(y))).", "https://a.com/x_(y)"),
+            ("https://a.com/[x]{y}])", "https://a.com/[x]{y}"),
+            ("https://a.com/((x)", "https://a.com/((x)"),
+            ("https://a.com/)x)", "https://a.com/)x"),
+        ] {
+            assert_eq!(urls(text, false).map(|(_, url)| url).collect::<Vec<_>>(), [want], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_linked_file_is_read_once_for_a_rule() {
+        let tree = Tree::new(["a.md", "b.md", "g.md"].map(|p| (p.to_owned(), crate::tree::Entry::File)));
+        let mut checker = Checker::new(&tree, false, false);
+        let (mut asked, mut found) = (Vec::new(), Vec::new());
+        for md in ["a.md", "b.md"] {
+            let mut read = |path: &str| {
+                asked.push(path.to_owned());
+                Ok("# One\n\n# Two\n".to_owned())
+            };
+            let text = "[x](g.md#one) [x](g.md#three) [x](g.md?plain=1#L2) [x](g.md?plain=1#L4)\n";
+            checker.file(md, text, &mut read, &mut |line, what| found.push(format!("{md}:{line}: {what}"))).expect("checked");
+        }
+        assert_eq!(asked, ["g.md", "g.md"], "for its headings and for its lines");
+        assert_eq!(found.len(), 4, "{found:?}");
+        assert_eq!(found[3], "b.md:1: g.md?plain=1#L4: no line 4 in g.md");
     }
 }

@@ -128,6 +128,48 @@ fn a_folder_left_out_is_not_read_and_a_typo_is_a_note() {
     assert_eq!(check("['!src/gen/**']").0, Some(2));
 }
 
+/// A symlink is followed through 64 names. One with more is a broken link, and no file to read.
+#[cfg(unix)]
+#[test]
+fn a_symlink_is_followed_up_to_a_limit() {
+    let links = "[[link]]\nid = 'links'\nwhy = 'x'\nfiles = ['a.md']\n";
+    let root = repo("far", &[("repo-rules.toml", links), ("a.md", "[x](near.rs)\n[y](far.rs)\n"), ("f", "// TODO\n")]);
+    for (name, dots) in [("near.rs", 63), ("far.rs", 64)] {
+        std::os::unix::fs::symlink(format!("{}f", "./".repeat(dots)), root.join(name)).expect("symlink");
+    }
+    let found = "a.md:2: [links] far.rs: no such file: far.rs with a target of more than 64 names\n";
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), found.into()));
+    std::fs::write(root.join("repo-rules.toml"), RULES).expect("write");
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("far.rs leads nowhere: far.rs with a target of more than 64 names"), "{err}");
+}
+
+/// After 64 questions about paths outside the scope, git lists everything at once, and the answers stay the same: also when
+/// that listing fails on a file no rule names.
+#[cfg(unix)]
+#[test]
+fn symlinks_out_of_the_scope_are_all_followed() {
+    use std::os::unix::ffi::OsStrExt;
+    let rules = RULES.replace("**/*.rs", "src/*.rs");
+    let root = repo("out-of-scope", &[("top", ""), ("sub/repo-rules.toml", &rules)]);
+    let names: Vec<String> = (0..70).map(|i| format!("{i:02}")).collect();
+    std::fs::create_dir_all(root.join("sub/src")).expect("mkdir");
+    // Each leads into a folder of its own, so each is a question. Those after the 64th lead to both sides of the root.
+    for (i, name) in names.iter().enumerate() {
+        let (real, target) = if i % 2 == 1 { ("up", "../../up") } else { ("sub/in", "../in") };
+        let dir = root.join(format!("{real}{name}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("f"), "// TODO\n").expect("write");
+        std::os::unix::fs::symlink(format!("{target}{name}/f"), root.join(format!("sub/src/{name}.rs"))).expect("symlink");
+    }
+    let found = names.iter().fold(String::new(), |all, name| all + &format!("src/{name}.rs:1: [todo] file an issue\n"));
+    assert_eq!(repo_rules(&root.join("sub"), &["check"]), (Some(1), found.clone()));
+    let odd = std::ffi::OsStr::from_bytes(b"\xff");
+    std::os::unix::fs::symlink(odd, root.join("odd")).expect("symlink");
+    assert_eq!(repo_rules(&root.join("sub"), &["check"]), (Some(1), found));
+}
+
 #[test]
 fn what_cannot_be_checked_is_not_a_pass() {
     let root = repo("unknown", &[("repo-rules.toml", RULES), ("a.rs", "")]);

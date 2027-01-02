@@ -484,12 +484,27 @@ It fetches any address the files name, one inside your network too. [docs/lychee
 | --- | --- |
 | 0 | Every rule holds (a note on stderr says which rules had nothing to compare or excuse) |
 | 1 | A rule is broken, an exception is out of date, a value isn't among those it must be in, a number moved the wrong way, a change added what may not grow, a folder lacks a required file, a file lacks a required match, a document doesn't name a file or names one that is gone, or a boundary crate misses a lint |
-| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` or a `may = "not-grow"` without `--base`, `list --counts` with no rule to count for, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens`, `skip` or `code` can't read, a `code` whose languages no file has a block in, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, `--external` with no rule that has `external` or without a working `curl`, an `external` with no link to check or a cache git doesn't ignore, an `agree` place with no value, whose glob matches no file or whose `after` or `until` matches no line, a `require` whose `dirs` match no folder or whose `files` match nothing, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
+| 2 | Can't check: a bad rules file, an unknown rule, a missing file, a `ratchet` or a `may = "not-grow"` without `--base`, `list --counts` with no rule to count for, a `--base` that isn't a commit here, a `ratchet` file that is a symlink or that git ignores, a symlink a rule must read that leads outside the repository, nowhere, into a submodule or in a loop, a link or a name that leads there, a `..` below a folder git doesn't list in a path a rule reads, a file `tokens`, `skip` or `code` can't read, a `code` whose languages no file has a block in, a number that is missing, not a number, or matched more than once, a boundary rule that can't check, a link rule with no Markdown, `--external` with no rule that has `external` or without a working `curl`, an `external` with no link to check or a cache git doesn't ignore, an `agree` place with no value, whose glob matches no file or whose `after` or `until` matches no line, an `agree` that finds too many values to compare, more links to fetch or numbers to print than there is room for, a `require` whose `dirs` match no folder or whose `files` match nothing, a `mention` whose `files` match nothing or whose `as` or `exist.as` finds no name |
 
 ## Limits
 
 - A `ratchet` or a `may = "not-grow"` can't compare a file that went through a git filter at the base, such as Git LFS: that is exit 2. It
   needs git 2.40 or newer.
+- A report shows the first 100,000 problems, or 16 MiB of them, and as many notes. The rest is counted: stderr says how many were
+  left out, and the exit code, the sums of `may = "not-grow"` and whether an `allow` entry is needed are those of all of them.
+- A message shows the first 4,096 bytes of a value, a line or a link, and is cut at 64 KiB. Values are compared whole.
+- A symlink is not followed when its target is longer than 4,096 bytes or 64 names (`.` and `..` count), or when more than 40
+  symlinks are on the way. It then leads nowhere, as one to a missing file does: a problem, or exit 2 when a rule has
+  to read it.
+- The text that rules read through symlinks is exit 2 when it is more than 256 MiB in all. A file counts again for each symlink to it
+  and for each rule that reads it.
+- A rules file, or a manifest that a `boundary` rule reads, is exit 2 when it is longer than 1 MiB or nests deeper than 32 levels,
+  brackets and the dots of keys together.
+- An `agree` that finds more than 1,000,000 values, or 64 MiB of them, is exit 2.
+- `--external` is exit 2 when the rules find more than 1,000,000 links to fetch, or 64 MiB of them with their files' names. A link
+  counts again for each rule that checks it. Without `--external` they are only counted, and have no limit.
+- `list --counts` is exit 2 when it has more than 1,000,000 numbers to print, those of all rules together.
+- With `--external`, a redirect to a URL longer than 16 KiB is a broken link.
 - Without `tokens` or `skip = ["comments"]`, it reads text, not Rust: a match in a comment counts. One in a string always does.
 - For rules about the shape of code, use [ast-grep](https://ast-grep.github.io).
 
