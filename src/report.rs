@@ -6,8 +6,6 @@
 use std::fmt::{self, Display, Write};
 use std::sync::Arc;
 
-use anyhow::ensure;
-
 /// How much a check keeps. Tests use small ones.
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
@@ -21,6 +19,12 @@ pub(crate) struct Limits {
     pub(crate) value_bytes: usize,
     /// Bytes read through symlinks, a file again for each symlink to it.
     pub(crate) linked_bytes: usize,
+    /// Links to other sites kept to be fetched, one again for each rule that checks it.
+    pub(crate) links: usize,
+    /// Bytes of those links, and of the names of the files they are in.
+    pub(crate) link_bytes: usize,
+    /// Files that `counts` gives a number for, one again for each rule.
+    pub(crate) counts: usize,
 }
 
 impl Limits {
@@ -34,6 +38,11 @@ impl Limits {
         value_bytes: 64 * 1024 * 1024,
         // Symlinks are for a few shared files, and this is more text than most repositories have.
         linked_bytes: 256 * 1024 * 1024,
+        // Far more than a site with many pages has, each of them fetched.
+        links: 1_000_000,
+        link_bytes: 64 * 1024 * 1024,
+        // One line of output each.
+        counts: 1_000_000,
     };
 }
 
@@ -201,24 +210,25 @@ pub(crate) fn listed<T: Display>(items: impl Iterator<Item = T> + Clone) -> impl
     })
 }
 
-/// Counts the values one `agree` finds. Too many are an error: a part of them can't say that all agree.
+/// Counts what must be kept whole, such as the values one `agree` finds. Too many are an error: a part of them can't say
+/// that all are good.
 pub(crate) struct Budget {
-    values: usize,
+    items: usize,
     bytes: usize,
-    limits: Limits,
 }
 
 impl Budget {
-    pub(crate) fn new(limits: Limits) -> Self {
-        Self { values: 0, bytes: 0, limits }
+    /// Room for so many items, and so many bytes of them.
+    pub(crate) fn new(items: usize, bytes: usize) -> Self {
+        Self { items, bytes }
     }
 
-    pub(crate) fn take(&mut self, value: &str) -> anyhow::Result<()> {
-        self.values += 1;
-        self.bytes = self.bytes.saturating_add(value.len());
-        let Limits { values, value_bytes, .. } = self.limits;
-        ensure!(self.values <= values && self.bytes <= value_bytes, "finds more than {values} values or {value_bytes} bytes of them");
-        Ok(())
+    /// Takes the room of one more item. Whether there was any.
+    #[must_use]
+    pub(crate) fn take(&mut self, bytes: usize) -> bool {
+        let (Some(items), Some(bytes)) = (self.items.checked_sub(1), self.bytes.checked_sub(bytes)) else { return false };
+        (self.items, self.bytes) = (items, bytes);
+        true
     }
 }
 

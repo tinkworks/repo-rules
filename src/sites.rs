@@ -13,7 +13,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::links;
-use crate::report::{Kept, Limits, Problem, Problems, Quote};
+use crate::report::{Budget, Kept, Limits, Problem, Problems, Quote};
 use crate::rules::{Allow, excused, globs};
 
 /// The longest wait before another try. A site that asks for more is not asked again.
@@ -167,7 +167,9 @@ pub(crate) struct Picker<'r> {
     used: Vec<bool>,
     used_path: Vec<bool>,
     any: bool,
+    /// The links to fetch, and how many there are, kept or not.
     links: Vec<Link>,
+    count: usize,
 }
 
 impl External {
@@ -205,6 +207,7 @@ impl External {
             used_path: vec![false; self.exclude_path.len()],
             any: false,
             links: Vec::new(),
+            count: 0,
         })
     }
 
@@ -224,13 +227,22 @@ impl External {
 }
 
 impl Picker<'_> {
-    /// Takes the links of one file. What is wrong with a link that needs no network is a problem at once.
-    pub(crate) fn file(&mut self, path: &str, links: Vec<(usize, String)>, problems: &mut Problems) {
+    /// Takes the links of one file. What is wrong with a link that needs no network is a problem at once. One to fetch is kept
+    /// as far as `room` goes, and past it is an error; without a `room` it is only counted.
+    pub(crate) fn file(
+        &mut self,
+        path: &str,
+        links: Vec<(usize, String)>,
+        limits: Limits,
+        mut room: Option<&mut Budget>,
+        problems: &mut Problems,
+    ) -> anyhow::Result<()> {
         let mut links = links.into_iter().filter(|(_, url)| kind(url).is_some()).peekable();
         if links.peek().is_none() || excused(&self.exclude_path, path, &mut self.used_path) {
-            return;
+            return Ok(());
         }
-        let file: Arc<str> = path.into();
+        // Its links share the file's name, so it counts once, with the first.
+        let mut file: Option<Arc<str>> = None;
         for (line, url) in links {
             let included = self.include.iter().any(|p| p.is_match(&url));
             let mut excluded = false;
@@ -248,7 +260,17 @@ impl Picker<'_> {
                 Some(Kind::Mail(address)) => wrong_address(address),
                 Some(Kind::File) => Some("a `file:` link leads somewhere only on the machine it was written on".to_owned()),
                 Some(Kind::Web) => {
-                    self.links.push(Link { file: Arc::clone(&file), line, url });
+                    self.count += 1;
+                    if let Some(room) = &mut room {
+                        let name = if file.is_none() { path.len() } else { 0 };
+                        ensure!(
+                            room.take(url.len() + name),
+                            "{path}:{line}: more than {} links to other sites, or {} bytes of them, for all rules",
+                            limits.links,
+                            limits.link_bytes
+                        );
+                        self.links.push(Link { file: Arc::clone(file.get_or_insert_with(|| path.into())), line, url });
+                    }
                     continue;
                 }
                 None => None,
@@ -257,6 +279,7 @@ impl Picker<'_> {
                 problems.says(format_args!("{path}:{line}"), format_args!("{}: {why}", Quote(&url)));
             }
         }
+        Ok(())
     }
 
     /// The links to fetch. An exception that excuses nothing is a problem, and so is, as an error, a rule with no link.
@@ -270,7 +293,7 @@ impl Picker<'_> {
                 format_args!("no link to another site needs this exception any more; delete it ({why})"),
             );
         }
-        Ok(Sites { id: id.to_owned(), external: self.external.clone(), links: self.links })
+        Ok(Sites { id: id.to_owned(), external: self.external.clone(), links: self.links, count: self.count })
     }
 }
 
@@ -369,7 +392,9 @@ pub type Fetch<'a> = dyn Fn(&Request<'_>) -> anyhow::Result<Answer> + Sync + 'a;
 pub struct Sites {
     id: String,
     external: External,
+    /// All `count` of them, or none if they were only counted.
     links: Vec<Link>,
+    count: usize,
 }
 
 /// What checking them found.
@@ -521,7 +546,7 @@ impl Sites {
 
     /// How many links there are.
     pub fn count(&self) -> usize {
-        self.links.len()
+        self.count
     }
 
     /// Where the rule keeps good answers, relative to the repository. The text there is a [`Cache`]'s.
@@ -543,6 +568,7 @@ impl Sites {
     }
 
     fn visit_within(&self, limits: Limits, fetch: &Fetch<'_>, cache: &mut Cache, now: u64) -> anyhow::Result<Visited> {
+        ensure!(self.links.len() == self.count, "the links to other sites were only counted, so none can be fetched");
         let mut pages: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for link in &self.links {
             let (url, anchor) = self.parts(&link.url);
@@ -867,8 +893,9 @@ mod tests {
     }
 
     fn sites(settings: &str, links: &[&str]) -> Sites {
-        let links = links.iter().enumerate().map(|(i, url)| Link { file: "a.md".into(), line: i + 1, url: (*url).to_owned() }).collect();
-        Sites { id: "web".to_owned(), external: external(settings), links }
+        let links: Vec<_> =
+            links.iter().enumerate().map(|(i, url)| Link { file: "a.md".into(), line: i + 1, url: (*url).to_owned() }).collect();
+        Sites { id: "web".to_owned(), external: external(settings), count: links.len(), links }
     }
 
     fn page(status: u16, content_type: &str, body: &str) -> Answer {
@@ -886,7 +913,8 @@ mod tests {
         let mut problems = Problems::new(Limits::USUAL);
         problems.rule("web", "");
         for (path, links) in files {
-            picker.file(path, links.iter().map(|l| (1, (*l).to_owned())).collect(), &mut problems);
+            let links = links.iter().map(|l| (1, (*l).to_owned())).collect();
+            picker.file(path, links, Limits::USUAL, Some(&mut Budget::new(99, 9999)), &mut problems).expect("room");
         }
         let sites = picker.finish("web", &mut problems).expect("links");
         (sites.links.into_iter().map(|link| link.url).collect(), problems.kept.lines.iter().map(ToString::to_string).collect())

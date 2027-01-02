@@ -61,7 +61,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let path = cli.root.join(&cli.rules);
     let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let rules = Rules::parse(&text).with_context(|| format!("{}", path.display()))?;
+    let mut rules = Rules::parse(&text).with_context(|| format!("{}", path.display()))?;
     let (only, base_rev, external) = match cli.command {
         Cmd::List { counts: true } => return counts(&cli.root, &rules),
         Cmd::List { counts: false } => {
@@ -72,6 +72,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Cmd::Check { only, base, external } => (only, base, external),
     };
+    if !external {
+        rules.only_count_links();
+    }
     let known = rules.list().count();
     if let Some(id) = only.iter().find(|id| !rules.list().any(|(known, _)| known == id.as_str())) {
         bail!("no rule is called `{id}`: see `repo-rules list`");

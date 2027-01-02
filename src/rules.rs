@@ -35,6 +35,9 @@ pub struct Rules {
     require: Vec<Require>,
     #[serde(default)]
     mention: Vec<Mention>,
+    /// Links to other sites are counted and not kept.
+    #[serde(skip)]
+    only_count_links: bool,
 }
 
 /// Text that must not appear, or without a `pattern`, files that must not be there, outside the listed exceptions.
@@ -424,6 +427,8 @@ struct Out {
     problems: Problems,
     notes: Kept<String>,
     sites: Vec<sites::Sites>,
+    /// Room for the links of all `sites` together, or none if they are only counted.
+    links: Option<Budget>,
 }
 
 /// The base, or the error every rule that compares with it gives when there is none.
@@ -531,11 +536,34 @@ impl Rules {
         self.forbid.iter().filter(|r| r.may.is_some()).map(|r| r.id.as_str())
     }
 
+    /// Makes [`check`](Self::check) count the links to other sites and not keep them, for a caller that won't fetch them:
+    /// each of [`Checked::sites`] then has its count, and visiting it is an error.
+    pub fn only_count_links(&mut self) {
+        self.only_count_links = true;
+    }
+
     /// How many lines each file has now that a [`counted`](Self::counted) rule finds, for every such rule. The arguments are
-    /// those of [`check`](Self::check), with `paths` in the scope of those rules.
+    /// those of [`check`](Self::check), with `paths` in the scope of those rules. Too many numbers in all are an error.
     pub fn counts<'a>(&'a self, paths: &'a [String], tree: &Tree<'_>, read: &mut Read<'_>) -> anyhow::Result<Vec<Count<'a>>> {
-        let counted = self.forbid.iter().filter(|r| r.may.is_some());
-        counted.map(|r| Ok((r.id.as_str(), r.count(paths, tree, read).with_context(|| format!("rule `{}`", r.id))?))).collect()
+        self.counts_within(Limits::USUAL, paths, tree, read)
+    }
+
+    fn counts_within<'a>(
+        &'a self,
+        limits: Limits,
+        paths: &'a [String],
+        tree: &Tree<'_>,
+        read: &mut Read<'_>,
+    ) -> anyhow::Result<Vec<Count<'a>>> {
+        let mut left = limits.counts;
+        let mut all = Vec::new();
+        for r in self.forbid.iter().filter(|r| r.may.is_some()) {
+            let counts = r.count(paths, tree, read, left).with_context(|| format!("rule `{}`", r.id))?;
+            let counts = counts.with_context(|| format!("rule `{}`: more than {} counts of a file, for all rules", r.id, limits.counts))?;
+            left -= counts.len();
+            all.push((r.id.as_str(), counts));
+        }
+        Ok(all)
     }
 
     /// The files the rules named in `only` (all of them if empty) ask git about.
@@ -630,7 +658,8 @@ impl Rules {
         };
         let read: &mut Read<'_> = &mut through;
         let on = |id: &String| only.is_empty() || only.contains(id);
-        let mut out = Out { problems: Problems::new(limits), notes: Kept::new(limits), sites: Vec::new() };
+        let links = (!self.only_count_links).then(|| Budget::new(limits.links, limits.link_bytes));
+        let mut out = Out { problems: Problems::new(limits), notes: Kept::new(limits), sites: Vec::new(), links };
         for (id, key, globs) in self.lists().filter(|(id, ..)| only.is_empty() || only.iter().any(|o| o == id)) {
             let dirs = key == "dirs";
             let what = if dirs { "folder that holds a file" } else { "file" };
@@ -661,7 +690,7 @@ impl Rules {
         }
         for r in self.link.iter().filter(|r| on(&r.id)) {
             out.problems.rule(&r.id, &r.why);
-            r.check(paths, tree, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
+            r.check(limits, paths, tree, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.agree.iter().filter(|r| on(&r.id)) {
             out.problems.rule(&r.id, &r.why);
@@ -690,7 +719,7 @@ impl Rules {
             let files = files.with_context(|| format!("rule `{}`", r.id))?;
             r.check(&files, tree, read, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
         }
-        let Out { problems: Problems { kept: problems, .. }, notes, sites } = out;
+        let Out { problems: Problems { kept: problems, .. }, notes, sites, .. } = out;
         Ok(Checked {
             problems: problems.lines,
             problems_left_out: problems.left_out,
@@ -979,8 +1008,14 @@ impl Forbid {
         Ok(())
     }
 
-    /// The forbidden lines of each file that has some, outside the exceptions: the most first.
-    fn count<'p>(&self, paths: &'p [String], tree: &Tree<'_>, read: &mut Read<'_>) -> anyhow::Result<Vec<(&'p str, usize)>> {
+    /// The forbidden lines of each file that has some, outside the exceptions: the most first. None if more than `most` have.
+    fn count<'p>(
+        &self,
+        paths: &'p [String],
+        tree: &Tree<'_>,
+        read: &mut Read<'_>,
+        most: usize,
+    ) -> anyhow::Result<Option<Vec<(&'p str, usize)>>> {
         let files = Globs::new(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
         let finder = self.finder()?;
@@ -996,6 +1031,9 @@ impl Forbid {
             blocks |= sites.looked;
             let n = sites.lines.len();
             if n > 0 {
+                if counts.len() == most {
+                    return Ok(None);
+                }
                 counts.push((path.as_str(), n));
             }
         }
@@ -1011,7 +1049,7 @@ impl Forbid {
             ensure!(blocks, NO_BLOCK);
         }
         counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-        Ok(counts)
+        Ok(Some(counts))
     }
 
     /// Reports the exceptions with nothing to excuse.
@@ -1175,7 +1213,7 @@ fn sets(doc: &toml::Value, tool: &str, name: &str) -> bool {
 }
 
 impl Link {
-    fn check(&self, paths: &[String], tree: &Tree<'_>, read: &mut Read<'_>, out: &mut Out) -> anyhow::Result<()> {
+    fn check(&self, limits: Limits, paths: &[String], tree: &Tree<'_>, read: &mut Read<'_>, out: &mut Out) -> anyhow::Result<()> {
         let files = Globs::new(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
         let mut used = vec![false; self.allow.len()];
@@ -1186,7 +1224,8 @@ impl Link {
             looked = true;
             let text = read(path)?;
             if let Some((external, picker)) = &mut external {
-                picker.file(path, links::external(path, &text, self.html, external.code), &mut out.problems);
+                let links = links::external(path, &text, self.html, external.code);
+                picker.file(path, links, limits, out.links.as_mut(), &mut out.problems)?;
             }
             let (allowed, mut broken) = (allow.is_match(path), false);
             checker.file(path, &text, read, &mut |line, what| {
@@ -1220,7 +1259,7 @@ impl Agree {
         if self.whole() {
             return self.identical(paths, read, &mut out.problems);
         }
-        let mut budget = Budget::new(limits);
+        let mut budget = Budget::new(limits.values, limits.value_bytes);
         let mut found = Vec::new();
         // What two places read alike is one value: compared with itself, it would agree forever.
         let mut seen = HashSet::new();
@@ -1228,7 +1267,7 @@ impl Agree {
             let files = place.files(paths)?;
             let (mut values, mut without) = (Vec::new(), Vec::new());
             for file in &files {
-                let here = place.values(file, read, &mut budget)?;
+                let here = place.values(file, read, limits, &mut budget)?;
                 if here.is_empty() {
                     without.push(*file);
                 }
@@ -1446,7 +1485,7 @@ impl Place {
     }
 
     /// Every value the pattern finds in `file` between `after` and `until`, and where.
-    fn values(&self, file: &str, read: &mut Read<'_>, budget: &mut Budget) -> anyhow::Result<Vec<Value>> {
+    fn values(&self, file: &str, read: &mut Read<'_>, limits: Limits, budget: &mut Budget) -> anyhow::Result<Vec<Value>> {
         let pattern = one_group(self.pattern.as_deref().unwrap_or_default())?;
         let after = self.after.as_deref().map(Regex::new).transpose()?;
         let until = self.until.as_deref().map(Regex::new).transpose()?;
@@ -1466,7 +1505,12 @@ impl Place {
                 break;
             }
             for value in pattern.captures_iter(line).filter_map(|c| c.get(1)) {
-                budget.take(value.as_str()).with_context(|| format!("`{}` at {file}:{n}", pattern.as_str()))?;
+                let Limits { values, value_bytes, .. } = limits;
+                ensure!(
+                    budget.take(value.as_str().len()),
+                    "`{}` at {file}:{n}: finds more than {values} values or {value_bytes} bytes of them",
+                    pattern.as_str()
+                );
                 found.push(Value { text: value.as_str().to_owned(), file: Arc::clone(&name), line: n });
             }
         }
@@ -2202,6 +2246,51 @@ mod tests {
         assert!(format!("{:#}", values(2, 99, "ab\nab\nab").unwrap_err()).contains("`^(.+)$` at f:3: finds more than 2 values"));
         assert_eq!(values(9, 6, "ab\nab\nab").unwrap(), 0);
         assert!(values(9, 5, "ab\nab\nab").is_err());
+    }
+
+    #[test]
+    fn the_links_of_all_rules_share_one_limit() {
+        let rule = |id: &str| format!("[[link]]\nid = '{id}'\nwhy = 'x'\nfiles = ['*.md']\n[link.external]\n");
+        let rules = format!("{}{}", rule("a"), rule("b"));
+        let files = [("a.md", "https://a.com\n\nhttps://b.com\n")];
+        let counts = |links, link_bytes| {
+            let found = run_within(Limits { links, link_bytes, ..Limits::USUAL }, &rules, &files, None)?;
+            anyhow::Ok(found.sites.iter().map(sites::Sites::count).collect::<Vec<_>>())
+        };
+        // For each rule two URLs of 13 bytes, and the file's name once.
+        assert_eq!(counts(4, 60).unwrap(), [2, 2], "just at both limits");
+        let error = format!("{:#}", counts(3, 60).unwrap_err());
+        assert!(error.contains("rule `b`: a.md:3: more than 3 links to other sites, or 60 bytes of them, for all rules"), "{error}");
+        assert!(counts(4, 59).is_err());
+    }
+
+    #[test]
+    fn links_that_nobody_fetches_are_counted_and_not_kept() {
+        let mut rules = Rules::parse("[[link]]\nid = 'a'\nwhy = 'x'\nfiles = ['*.md']\n[link.external]\n").unwrap();
+        rules.only_count_links();
+        let tree = Tree::new([("a.md".to_owned(), Entry::File)]);
+        let limits = Limits { links: 0, link_bytes: 0, ..Limits::USUAL };
+        let mut read = |_: &str| Ok("https://a.com\n\nhttps://b.com\n".to_owned());
+        let found = rules.check_within(limits, &[], &["a.md".to_owned()], &tree, &mut read, None).unwrap();
+        assert_eq!((found.sites.len(), found.sites[0].count()), (1, 2));
+        // There is nothing to fetch, and that must not pass for good links.
+        let fetch = |_: &sites::Request<'_>| unreachable!("no link was kept");
+        assert!(found.sites[0].visit(&fetch, &mut sites::Cache::default(), 0).is_err());
+    }
+
+    #[test]
+    fn the_counts_of_all_rules_share_one_limit() {
+        let rule = |id: &str| format!("{}may = 'not-grow'\n", NO_SLEEP.replace("'sleep'", &format!("'{id}'")));
+        let rules = Rules::parse(&format!("{}{}", rule("a"), rule("b"))).unwrap();
+        let paths = ["src/a.rs", "src/b.rs"].map(str::to_owned);
+        let tree = Tree::new(paths.iter().map(|p| (p.clone(), Entry::File)));
+        let counts = |counts| {
+            let limits = Limits { counts, ..Limits::USUAL };
+            rules.counts_within(limits, &paths, &tree, &mut |_| Ok("sleep(".to_owned())).map(|all| all.len())
+        };
+        assert_eq!(counts(4).unwrap(), 2);
+        let error = format!("{:#}", counts(3).unwrap_err());
+        assert!(error.contains("rule `b`: more than 3 counts of a file, for all rules"), "{error}");
     }
 
     #[test]
