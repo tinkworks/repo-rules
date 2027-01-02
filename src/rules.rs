@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Display};
+use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -11,7 +12,9 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::blocks::{self, Blocks};
+use crate::config;
 use crate::links;
+use crate::report::{Budget, Kept, Limits, Problem, Problems, Quote, listed};
 use crate::sites::{self, External};
 use crate::tokens::{self, Tokens};
 use crate::tree::{Found, Tree};
@@ -301,42 +304,6 @@ struct Move {
     why: String,
 }
 
-/// One broken rule. Its `Display` is the line the command prints: `at: [id] message`.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Problem {
-    /// `path:line`, or the rules file's entry that is out of date.
-    at: String,
-    id: String,
-    message: String,
-}
-
-impl Problem {
-    pub(crate) fn new(at: String, id: &str, message: String) -> Self {
-        Self { at, id: id.to_owned(), message }
-    }
-
-    /// `path:line`, or the rules file's entry that is out of date.
-    pub fn at(&self) -> &str {
-        &self.at
-    }
-
-    /// The id of the rule that is broken.
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// The rule's reason, or what is out of date.
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-}
-
-impl fmt::Display for Problem {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: [{}] {}", self.at, self.id, self.message)
-    }
-}
-
 /// Reads a file by its path relative to the repository. Rules read through this, so a caller can serve files from anywhere.
 ///
 /// It reads a real file, never a symlink: [`Rules::check`] follows those itself, through the [`Tree`].
@@ -399,15 +366,64 @@ impl Scope {
 }
 
 /// What a check found. Notes aren't problems: they say what was not compared.
+///
+/// Of very many problems or notes only the first are here, and how many more there are. A broken rule always has a problem
+/// here or is counted, and with none at all in `problems`, none was left out.
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Checked {
     /// The rules that are broken.
     pub problems: Vec<Problem>,
+    /// How many more problems there are, which were not kept.
+    pub problems_left_out: usize,
     /// What was not compared.
     pub notes: Vec<String>,
+    /// How many more notes there are, which were not kept.
+    pub notes_left_out: usize,
     /// The links to other sites, of each rule that checks them. They were not visited: that takes a network.
     pub sites: Vec<sites::Sites>,
+}
+
+impl Checked {
+    /// Takes the broken links that visiting one of the [`sites`](Self::sites) found, as far as there is room.
+    pub fn add(&mut self, visited: sites::Visited) {
+        self.add_within(Limits::USUAL, visited);
+    }
+
+    fn add_within(&mut self, limits: Limits, visited: sites::Visited) {
+        let mut kept = Kept::after(std::mem::take(&mut self.problems), self.problems_left_out, limits);
+        for problem in visited.problems {
+            kept.offer(|| problem);
+        }
+        (self.problems, self.problems_left_out) = (kept.lines, kept.left_out + visited.problems_left_out);
+    }
+
+    /// Adds a note after the others, if there is room.
+    pub fn note(&mut self, text: &str) {
+        let mut kept = Kept::after(std::mem::take(&mut self.notes), self.notes_left_out, Limits::USUAL);
+        kept.note(format_args!("{text}"));
+        (self.notes, self.notes_left_out) = (kept.lines, kept.left_out);
+    }
+
+    /// Puts notes before the others, as far as there is room for all of them.
+    pub fn notes_before(&mut self, texts: impl IntoIterator<Item = String>) {
+        self.notes_before_within(Limits::USUAL, texts);
+    }
+
+    fn notes_before_within(&mut self, limits: Limits, texts: impl IntoIterator<Item = String>) {
+        let mut kept = Kept::new(limits);
+        for text in texts.into_iter().chain(std::mem::take(&mut self.notes)) {
+            kept.offer(|| text);
+        }
+        (self.notes, self.notes_left_out) = (kept.lines, kept.left_out + self.notes_left_out);
+    }
+}
+
+/// What the rules checked so far found.
+struct Out {
+    problems: Problems,
+    notes: Kept<String>,
+    sites: Vec<sites::Sites>,
 }
 
 /// The base, or the error every rule that compares with it gives when there is none.
@@ -418,7 +434,7 @@ fn need<'a, 'b>(base: &'a mut Option<Base<'b>>) -> anyhow::Result<&'a mut Base<'
 impl Rules {
     /// Parses the text of a rules file. Fails on an unknown key, a duplicate id or a path that leaves the folder.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        let rules: Self = toml::from_str(text)?;
+        let rules: Self = config::parse(text)?;
         let mut ids: Vec<&str> = rules.list().map(|(id, _)| id).collect();
         ensure!(!ids.is_empty(), "no rules");
         ids.sort_unstable();
@@ -586,21 +602,44 @@ impl Rules {
         paths: &[String],
         tree: &Tree<'_>,
         read: &mut Read<'_>,
+        base: Option<Base<'_>>,
+    ) -> anyhow::Result<Checked> {
+        self.check_within(Limits::USUAL, only, paths, tree, read, base)
+    }
+
+    fn check_within(
+        &self,
+        limits: Limits,
+        only: &[String],
+        paths: &[String],
+        tree: &Tree<'_>,
+        read: &mut Read<'_>,
         mut base: Option<Base<'_>>,
     ) -> anyhow::Result<Checked> {
         // The caller reads real files; a symlink is followed here, so that nothing outside the repository is read.
-        let mut through = |path: &str| -> anyhow::Result<String> { read(&tree.file(path)?) };
+        let mut linked = 0_usize;
+        let mut through = |path: &str| -> anyhow::Result<String> {
+            let file = tree.file(path)?;
+            let text = read(&file)?;
+            if file != path {
+                linked = linked.saturating_add(text.len());
+                let most = limits.linked_bytes;
+                ensure!(linked <= most, "{path}: the symlinks that the rules read lead to more than {most} bytes in all");
+            }
+            Ok(text)
+        };
         let read: &mut Read<'_> = &mut through;
         let on = |id: &String| only.is_empty() || only.contains(id);
-        let mut out = Checked::default();
+        let mut out = Out { problems: Problems::new(limits), notes: Kept::new(limits), sites: Vec::new() };
         for (id, key, globs) in self.lists().filter(|(id, ..)| only.is_empty() || only.iter().any(|o| o == id)) {
             let dirs = key == "dirs";
             let what = if dirs { "folder that holds a file" } else { "file" };
             for glob in idle(globs, dirs, tree).with_context(|| format!("rule `{id}`"))? {
-                out.notes.push(format!("[{id}] `{glob}` leaves out nothing: it matches no {what} where the rule looks"));
+                out.notes.note(format_args!("[{id}] `{glob}` leaves out nothing: it matches no {what} where the rule looks"));
             }
         }
         for r in self.forbid.iter().filter(|r| on(&r.id)) {
+            out.problems.rule(&r.id, &r.why);
             if r.pattern.is_none() {
                 r.check_files(paths, tree, &mut out).with_context(|| format!("rule `{}`", r.id))?;
             } else if r.may.is_none() {
@@ -616,16 +655,20 @@ impl Rules {
                 .with_context(|| format!("what changed since {}", base.rev))?;
             let now: HashSet<&str> = paths.iter().map(String::as_str).collect();
             for r in growing {
+                out.problems.rule(&r.id, &r.why);
                 r.check_growth(paths, &now, &changes, base.rev, tree, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
             }
         }
         for r in self.link.iter().filter(|r| on(&r.id)) {
+            out.problems.rule(&r.id, &r.why);
             r.check(paths, tree, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.agree.iter().filter(|r| on(&r.id)) {
-            r.check(paths, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
+            out.problems.rule(&r.id, &r.why);
+            r.check(limits, paths, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.ratchet.iter().filter(|r| on(&r.id)) {
+            out.problems.rule(&r.id, &r.why);
             let base = need(&mut base).with_context(|| format!("rule `{}`", r.id))?;
             // The base is read from git, so the file must be one git lists: not ignored, not a symlink.
             ensure!(
@@ -637,33 +680,36 @@ impl Rules {
             r.check(read, base, &mut out).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.require.iter().filter(|r| on(&r.id)) {
+            out.problems.rule(&r.id, &r.why);
             let files = r.files(paths, tree, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
             r.check(&files, read, &mut out).with_context(|| format!("rule `{}`", r.id))?;
         }
         for r in self.mention.iter().filter(|r| on(&r.id)) {
-            let files = Globs::new(&r.files).and_then(|g| real_files(paths, tree, &r.id, |p| g.is_match(p), &mut out.problems));
+            out.problems.rule(&r.id, &r.why);
+            let files = Globs::new(&r.files).and_then(|g| real_files(paths, tree, |p| g.is_match(p), &mut out.problems));
             let files = files.with_context(|| format!("rule `{}`", r.id))?;
             r.check(&files, tree, read, &mut out.problems).with_context(|| format!("rule `{}`", r.id))?;
         }
-        Ok(out)
+        let Out { problems: Problems { kept: problems, .. }, notes, sites } = out;
+        Ok(Checked {
+            problems: problems.lines,
+            problems_left_out: problems.left_out,
+            notes: notes.lines,
+            notes_left_out: notes.left_out,
+            sites,
+        })
     }
 }
 
 /// The files among `paths` for a rule that asks which files there are. Of those it `names`, a symlink counts only where it leads to
 /// a file, and one that doesn't is a problem of the rule, said once. One that can't be judged (it leaves the repository)
 /// is an error.
-fn real_files(
-    paths: &[String],
-    tree: &Tree<'_>,
-    id: &str,
-    names: impl Fn(&str) -> bool,
-    problems: &mut Vec<Problem>,
-) -> anyhow::Result<Vec<String>> {
+fn real_files(paths: &[String], tree: &Tree<'_>, names: impl Fn(&str) -> bool, problems: &mut Problems) -> anyhow::Result<Vec<String>> {
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
         match if names(path) && tree.is_symlink(path)? { tree.why_not_file(path)? } else { None } {
             None => files.push(path.clone()),
-            Some(why) => problems.push(Problem { at: path.clone(), id: id.to_owned(), message: why }),
+            Some(why) => problems.says(format_args!("{path}"), format_args!("{why}")),
         }
     }
     Ok(files)
@@ -852,9 +898,9 @@ impl Forbid {
     }
 
     /// Says how many sites `excuse` let through, so that they stay visible.
-    fn note_excused(&self, excused: usize, place: &str, out: &mut Checked) {
+    fn note_excused(&self, excused: usize, place: &str, out: &mut Out) {
         if excused > 0 {
-            out.notes.push(format!("[{}] `excuse` let {excused} line(s) through{place}", self.id));
+            out.notes.note(format_args!("[{}] `excuse` let {excused} line(s) through{place}", self.id));
         }
     }
 
@@ -869,7 +915,7 @@ impl Forbid {
         rev: &str,
         tree: &Tree<'_>,
         read: &mut Read<'_>,
-        out: &mut Checked,
+        out: &mut Out,
     ) -> anyhow::Result<()> {
         let files = Globs::new(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
@@ -893,7 +939,7 @@ impl Forbid {
             let is_link = now.contains(path) && tree.is_symlink(path)?;
             if is_link {
                 // Its text is another file's, which has its own count.
-                out.notes.push(format!("[{}] {path} is a symlink, so nothing in it was counted", self.id));
+                out.notes.note(format_args!("[{}] {path} is a symlink, so nothing in it was counted", self.id));
             }
             if is_link || !now.contains(path) {
                 continue;
@@ -903,33 +949,33 @@ impl Forbid {
             excused += here;
             after += lines.len();
             if lines.len() > was {
-                sites.extend(lines.into_iter().map(|n| format!("{path}:{n}")));
+                sites.push((path, lines));
             }
         }
         if !compared {
-            out.notes.push(format!("[{}] no file it counts in changed since {rev}, nothing was compared", self.id));
+            out.notes.note(format_args!("[{}] no file it counts in changed since {rev}, nothing was compared", self.id));
         }
         self.note_excused(excused, " in the files that changed", out);
         if after > before {
-            out.problems.extend(sites.into_iter().map(|at| Problem { at, id: self.id.clone(), message: self.why.clone() }));
-            out.problems.push(Problem {
-                at: format!("since {rev}"),
-                id: self.id.clone(),
-                message: format!("{before} before, {after} now in the files that changed; a change may not add one"),
-            });
+            for (path, n) in sites.iter().flat_map(|(path, lines)| lines.iter().map(move |n| (path, n))) {
+                out.problems.why(format_args!("{path}:{n}"));
+            }
+            out.problems.says(
+                format_args!("since {rev}"),
+                format_args!("{before} before, {after} now in the files that changed; a change may not add one"),
+            );
         }
-        for (i, a) in self.allow.iter().enumerate() {
-            let mut used = false;
-            for path in paths.iter().filter(|p| files.is_match(p) && allow.matches(p).contains(&i)) {
-                used = !finder.sites(path, &read(path)?)?.lines.is_empty();
-                if used {
-                    break;
+        let mut used = vec![false; self.allow.len()];
+        for path in paths.iter().filter(|p| files.is_match(p)) {
+            let entries = allow.matches(path);
+            // Read only for an entry that no file before this one needs.
+            if entries.iter().any(|&i| !used[i]) && !finder.sites(path, &read(path)?)?.lines.is_empty() {
+                for i in entries {
+                    used[i] = true;
                 }
             }
-            if !used {
-                out.problems.push(self.unneeded(a));
-            }
         }
+        self.unneeded(&used, out);
         Ok(())
     }
 
@@ -968,24 +1014,25 @@ impl Forbid {
         Ok(counts)
     }
 
-    /// An exception with nothing to excuse.
-    fn unneeded(&self, a: &Allow) -> Problem {
-        Problem {
-            at: format!("allow `{}`", a.files),
-            id: self.id.clone(),
-            message: format!("nothing there needs this exception any more; delete it ({})", a.why),
+    /// Reports the exceptions with nothing to excuse.
+    fn unneeded(&self, used: &[bool], out: &mut Out) {
+        for (a, _) in self.allow.iter().zip(used).filter(|(_, used)| !**used) {
+            out.problems.says(
+                format_args!("allow `{}`", a.files),
+                format_args!("nothing there needs this exception any more; delete it ({})", a.why),
+            );
         }
     }
 
     /// Without a `pattern`: no file matches, outside the exceptions. No file is read. That none matches is what the rule
     /// asks for, so it is no error; a glob that starts in a folder that isn't there is a note, as it may be a typo.
-    fn check_files(&self, paths: &[String], tree: &Tree<'_>, out: &mut Checked) -> anyhow::Result<()> {
+    fn check_files(&self, paths: &[String], tree: &Tree<'_>, out: &mut Out) -> anyhow::Result<()> {
         let files = Globs::new(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
         let mut used = vec![false; self.allow.len()];
         for path in paths.iter().filter(|p| files.is_match(p)) {
             if !excused(&allow, path, &mut used) {
-                out.problems.push(Problem { at: path.clone(), id: self.id.clone(), message: self.why.clone() });
+                out.problems.why(format_args!("{path}"));
             }
         }
         for glob in included(&self.files) {
@@ -993,15 +1040,15 @@ impl Forbid {
             // One file, or a whole folder: that it is gone is the point, so ask about the folder above.
             let whole = glob.strip_prefix(folder.as_str()).is_some_and(|rest| matches!(rest, "" | "/**"));
             let folder = if whole { split(&folder).0 } else { &folder };
-            if matches!(tree.resolve(folder)?, Found::Missing(_)) {
-                out.notes.push(format!("[{}] `{glob}` can match nothing: there is no folder `{folder}`", self.id));
+            if matches!(tree.resolve(folder)?, Found::Missing(_) | Found::Long(_)) {
+                out.notes.note(format_args!("[{}] `{glob}` can match nothing: there is no folder `{folder}`", self.id));
             }
         }
-        out.problems.extend(self.allow.iter().zip(used).filter(|(_, used)| !used).map(|(a, _)| self.unneeded(a)));
+        self.unneeded(&used, out);
         Ok(())
     }
 
-    fn check(&self, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
+    fn check(&self, paths: &[String], read: &mut Read<'_>, out: &mut Out) -> anyhow::Result<()> {
         let files = Globs::new(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
         let finder = self.finder()?;
@@ -1016,12 +1063,13 @@ impl Forbid {
             found |= sites.found;
             blocks |= sites.looked;
             excused += sites.excused;
-            for n in sites.lines {
-                for &i in &allowed {
-                    used[i] = true;
+            if allowed.is_empty() {
+                for n in sites.lines {
+                    out.problems.why(format_args!("{path}:{n}"));
                 }
-                if allowed.is_empty() {
-                    out.problems.push(Problem { at: format!("{path}:{n}"), id: self.id.clone(), message: self.why.clone() });
+            } else if !sites.lines.is_empty() {
+                for i in allowed {
+                    used[i] = true;
                 }
             }
         }
@@ -1031,14 +1079,12 @@ impl Forbid {
         self.note_excused(excused, "", out);
         // With `unless`, lines that match are expected, so none at all is worth saying.
         if self.unless.is_some() && !found {
-            out.notes.push(format!("[{}] `{}` matches nothing, so `unless` was not needed", self.id, finder.pattern));
+            out.notes.note(format_args!("[{}] `{}` matches nothing, so `unless` was not needed", self.id, finder.pattern));
         }
         match &self.boundary {
             // With a boundary, each entry is a crate and gets its own, more precise, stale report.
             Some(boundary) => self.check_boundary(boundary, paths, read, out)?,
-            None => {
-                out.problems.extend(self.allow.iter().zip(used).filter(|(_, used)| !used).map(|(a, _)| self.unneeded(a)));
-            }
+            None => self.unneeded(&used, out),
         }
         Ok(())
     }
@@ -1065,33 +1111,28 @@ impl Forbid {
     }
 
     /// Each allowed crate exists, uses what the rule forbids, and sets the boundary lints.
-    fn check_boundary(&self, boundary: &Boundary, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
+    fn check_boundary(&self, boundary: &Boundary, paths: &[String], read: &mut Read<'_>, out: &mut Out) -> anyhow::Result<()> {
         let pattern = self.pattern()?;
         for a in &self.allow {
-            let at = format!("allow `{}`", a.files);
             let dir = a.files.strip_suffix("/**").filter(|d| !d.is_empty() && !d.contains(['*', '?', '[', ']', '{', '}', '\\']));
             let Some(dir) = dir else {
-                out.problems.push(Problem {
-                    at,
-                    id: self.id.clone(),
-                    message: "a boundary entry is one crate: write it as `<crate directory>/**`".to_owned(),
-                });
+                out.problems.says(
+                    format_args!("allow `{}`", a.files),
+                    format_args!("a boundary entry is one crate: write it as `<crate directory>/**`"),
+                );
                 continue;
             };
             let manifest = format!("{dir}/Cargo.toml");
             if !paths.iter().any(|p| p == &manifest) {
-                out.problems.push(Problem { at, id: self.id.clone(), message: format!("{manifest} does not exist") });
+                out.problems.says(format_args!("allow `{}`", a.files), format_args!("{manifest} does not exist"));
                 continue;
             }
-            let doc: toml::Value = toml::from_str(&read(&manifest)?).with_context(|| format!("reading {manifest}"))?;
+            let doc: toml::Value = config::parse(&read(&manifest)?).with_context(|| format!("reading {manifest}"))?;
             for lint in &boundary.lints {
                 let (tool, name) = lint.split_once("::").expect("checked when the rules were read");
                 if !sets(&doc, tool, name) {
-                    out.problems.push(Problem {
-                        at: manifest.clone(),
-                        id: self.id.clone(),
-                        message: format!("a boundary crate must set {name} = \"deny\" in [lints.{tool}]"),
-                    });
+                    out.problems
+                        .says(format_args!("{manifest}"), format_args!("a boundary crate must set {name} = \"deny\" in [lints.{tool}]"));
                 }
             }
             // To the rule, the opt-out in the manifest is already a use of the crate, so ask the sources.
@@ -1107,11 +1148,10 @@ impl Forbid {
                 }
             }
             if !uses {
-                out.problems.push(Problem {
-                    at,
-                    id: self.id.clone(),
-                    message: format!("allows `{}`, which uses no `unsafe`: delete the entry", a.files),
-                });
+                out.problems.says(
+                    format_args!("allow `{}`", a.files),
+                    format_args!("allows `{}`, which uses no `unsafe`: delete the entry", a.files),
+                );
             }
         }
         Ok(())
@@ -1135,37 +1175,33 @@ fn sets(doc: &toml::Value, tool: &str, name: &str) -> bool {
 }
 
 impl Link {
-    fn check(&self, paths: &[String], tree: &Tree<'_>, read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
+    fn check(&self, paths: &[String], tree: &Tree<'_>, read: &mut Read<'_>, out: &mut Out) -> anyhow::Result<()> {
         let files = Globs::new(&self.files)?;
         let allow = globs(self.allow.iter().map(|a| &a.files))?;
         let mut used = vec![false; self.allow.len()];
         let mut looked = false;
         let mut external = self.external.as_ref().map(|e| Ok::<_, anyhow::Error>((e, e.picker()?))).transpose()?;
+        let mut checker = links::Checker::new(tree, self.heading_ids, self.html);
         for path in paths.iter().filter(|p| files.is_match(p)) {
             looked = true;
             let text = read(path)?;
             if let Some((external, picker)) = &mut external {
-                picker.file(&self.id, path, links::external(path, &text, self.html, external.code), &mut out.problems);
+                picker.file(path, links::external(path, &text, self.html, external.code), &mut out.problems);
             }
-            let broken = links::broken(path, &text, tree, read, self.heading_ids, self.html)?;
-            if !broken.is_empty() && excused(&allow, path, &mut used) {
-                continue;
-            }
-            for broken in broken {
-                out.problems.push(Problem {
-                    at: format!("{path}:{}", broken.line),
-                    id: self.id.clone(),
-                    message: format!("{}: {}", broken.link, broken.reason),
-                });
+            let (allowed, mut broken) = (allow.is_match(path), false);
+            checker.file(path, &text, read, &mut |line, what| {
+                broken = true;
+                if !allowed {
+                    out.problems.says(format_args!("{path}:{line}"), what);
+                }
+            })?;
+            if broken {
+                excused(&allow, path, &mut used);
             }
         }
         ensure!(looked, "`files` matches no file");
         for (a, _) in self.allow.iter().zip(used).filter(|(_, used)| !used) {
-            out.problems.push(Problem {
-                at: format!("allow `{}`", a.files),
-                id: self.id.clone(),
-                message: format!("no link there is broken any more; delete it ({})", a.why),
-            });
+            out.problems.says(format_args!("allow `{}`", a.files), format_args!("no link there is broken any more; delete it ({})", a.why));
         }
         if let Some((_, picker)) = external {
             out.sites.push(picker.finish(&self.id, &mut out.problems)?);
@@ -1180,10 +1216,11 @@ impl Agree {
         self.at.iter().any(|p| p.pattern.is_none())
     }
 
-    fn check(&self, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
+    fn check(&self, limits: Limits, paths: &[String], read: &mut Read<'_>, out: &mut Out) -> anyhow::Result<()> {
         if self.whole() {
             return self.identical(paths, read, &mut out.problems);
         }
+        let mut budget = Budget::new(limits);
         let mut found = Vec::new();
         // What two places read alike is one value: compared with itself, it would agree forever.
         let mut seen = HashSet::new();
@@ -1191,7 +1228,7 @@ impl Agree {
             let files = place.files(paths)?;
             let (mut values, mut without) = (Vec::new(), Vec::new());
             for file in &files {
-                let here = place.values(file, read)?;
+                let here = place.values(file, read, &mut budget)?;
                 if here.is_empty() {
                     without.push(*file);
                 }
@@ -1202,7 +1239,7 @@ impl Agree {
             let pattern = place.pattern.as_deref().unwrap_or_default();
             ensure!(without.len() < files.len(), "`{pattern}` matches nothing in {}", place.file);
             if let Some(first) = without.first() {
-                out.notes.push(format!(
+                out.notes.note(format_args!(
                     "[{}] `{pattern}` matches nothing in {} of the {} files of `{}`, {first} the first",
                     self.id,
                     without.len(),
@@ -1218,14 +1255,14 @@ impl Agree {
         }
         match self.each {
             Each::Same => self.same(&found, problems)?,
-            Each::In => self.excuse(self.within(&found), problems),
-            Each::Set => self.excuse(self.unshared(&found), problems),
+            Each::In => self.within(&found, problems),
+            Each::Set => self.unshared(&found, problems),
         }
         Ok(())
     }
 
     /// Every file has the text of the first one: another is a problem, once, at the first line that differs.
-    fn identical(&self, paths: &[String], read: &mut Read<'_>, problems: &mut Vec<Problem>) -> anyhow::Result<()> {
+    fn identical(&self, paths: &[String], read: &mut Read<'_>, problems: &mut Problems) -> anyhow::Result<()> {
         let mut files = Vec::new();
         for place in &self.at {
             files.extend(place.files(paths)?);
@@ -1243,25 +1280,24 @@ impl Agree {
         let want = text(first)?;
         for file in &files[1..] {
             if let Some((line, message)) = difference(&text(file)?, &want, first) {
-                problems.push(Problem { at: format!("{file}:{line}"), id: self.id.clone(), message: format!("{message}: {}", self.why) });
+                problems.says(format_args!("{file}:{line}"), format_args!("{message}: {}", self.why));
             }
         }
         Ok(())
     }
 
     /// Every value is the first one.
-    fn same(&self, found: &[Vec<(String, String)>], problems: &mut Vec<Problem>) -> anyhow::Result<()> {
+    fn same(&self, found: &[Vec<Value>], problems: &mut Problems) -> anyhow::Result<()> {
         let mut all = found.iter().flatten();
-        let (want, from) = all.next().expect("every place found a value");
+        let want = all.next().expect("every place found a value");
         let mut values = 1;
-        for (value, at) in all {
+        for value in all {
             values += 1;
-            if value != want {
-                problems.push(Problem {
-                    at: at.clone(),
-                    id: self.id.clone(),
-                    message: format!("`{value}` here, `{want}` at {from}: {}", self.why),
-                });
+            if value.text != want.text {
+                problems.says(
+                    format_args!("{}", value.at()),
+                    format_args!("`{}` here, `{}` at {}: {}", Quote(&value.text), Quote(&want.text), want.at(), self.why),
+                );
             }
         }
         ensure!(values > 1, "found one value, so there is nothing to compare it with");
@@ -1269,90 +1305,104 @@ impl Agree {
     }
 
     /// A place has a value once: every later one is a problem.
-    fn repeated(&self, found: &[Vec<(String, String)>], problems: &mut Vec<Problem>) {
+    fn repeated(&self, found: &[Vec<Value>], problems: &mut Problems) {
         for values in found {
             let mut first = HashMap::new();
-            for (value, at) in values {
-                match first.entry(value.as_str()) {
+            for value in values {
+                match first.entry(value.text.as_str()) {
                     Entry::Vacant(e) => {
-                        e.insert(at);
+                        e.insert(value);
                     }
-                    Entry::Occupied(e) => problems.push(Problem {
-                        at: at.clone(),
-                        id: self.id.clone(),
-                        message: format!("`{value}` again, first at {}: {}", e.get(), self.why),
-                    }),
+                    Entry::Occupied(e) => problems.says(
+                        format_args!("{}", value.at()),
+                        format_args!("`{}` again, first at {}: {}", Quote(&value.text), e.get().at(), self.why),
+                    ),
                 }
             }
         }
     }
 
     /// The values of the first place that are not among the values of the rest.
-    fn within<'a>(&self, found: &'a [Vec<(String, String)>]) -> Vec<Missing<'a>> {
-        let among: HashSet<&str> = found[1..].iter().flatten().map(|(value, _)| value.as_str()).collect();
+    fn within(&self, found: &[Vec<Value>], problems: &mut Problems) {
+        let among: HashSet<&str> = found[1..].iter().flatten().map(|value| value.text.as_str()).collect();
         let mut files: Vec<&str> = self.at[1..].iter().map(|p| p.file.as_str()).collect();
         files.dedup();
-        let missing = found[0].iter().filter(|(value, _)| !among.contains(value.as_str()));
-        missing.map(|(value, at)| Missing { value, at, says: format!("is not one of the values in {}", files.join(", ")) }).collect()
+        let missing = found[0].iter().filter(|value| !among.contains(value.text.as_str()));
+        self.excuse(missing, |_| format!("is not one of the values in {}", listed(files.iter())), problems);
     }
 
     /// The values that some place has and another doesn't, each where it is first found.
-    fn unshared<'a>(&self, found: &'a [Vec<(String, String)>]) -> Vec<Missing<'a>> {
-        let sets: Vec<HashSet<&str>> = found.iter().map(|values| values.iter().map(|(value, _)| value.as_str()).collect()).collect();
+    fn unshared(&self, found: &[Vec<Value>], problems: &mut Problems) {
+        let sets: Vec<HashSet<&str>> = found.iter().map(|values| values.iter().map(|value| value.text.as_str()).collect()).collect();
+        // How many places have each value, so that only one that is missing is looked for in every place.
+        let mut have: HashMap<&str, usize> = HashMap::new();
+        for value in sets.iter().flatten() {
+            *have.entry(value).or_default() += 1;
+        }
         // Two places in one file are told apart by their patterns.
-        let name = |place: &Place| match self.at.iter().filter(|p| p.file == place.file).count() {
+        let mut places: HashMap<&str, usize> = HashMap::new();
+        for place in &self.at {
+            *places.entry(&place.file).or_default() += 1;
+        }
+        let name = |place: &Place| match places[place.file.as_str()] {
             1 => place.file.clone(),
             _ => format!("{} (`{}`)", place.file, place.pattern.as_deref().unwrap_or_default()),
         };
         let mut seen = HashSet::new();
-        let mut missing = Vec::new();
-        for (value, at) in found.iter().flatten().filter(|(value, _)| seen.insert(value.as_str())) {
-            let lack: Vec<String> =
-                self.at.iter().zip(&sets).filter(|(_, set)| !set.contains(value.as_str())).map(|(place, _)| name(place)).collect();
-            if !lack.is_empty() {
-                missing.push(Missing { value, at, says: format!("is missing from {}", lack.join(", ")) });
-            }
-        }
-        missing
+        let first = found.iter().flatten().filter(|value| seen.insert(value.text.as_str()));
+        let lack = |value: &Value| {
+            let lack = self.at.iter().zip(&sets).filter(|(_, set)| !set.contains(value.text.as_str()));
+            format!("is missing from {}", listed(lack.map(|(place, _)| name(place))))
+        };
+        self.excuse(first.filter(|value| have[value.text.as_str()] < sets.len()), lack, problems);
     }
 
-    /// Reports the values that no `allow` entry lets be missing, and the entries nothing needs.
-    fn excuse(&self, missing: Vec<Missing<'_>>, problems: &mut Vec<Problem>) {
+    /// Reports the values that no `allow` entry lets be missing, and the entries nothing needs. `says` is what is wrong with one.
+    fn excuse<'v>(&self, missing: impl Iterator<Item = &'v Value>, says: impl Fn(&Value) -> String, problems: &mut Problems) {
         let mut used = vec![false; self.allow.len()];
-        for Missing { value, at, says } in missing {
-            match self.allow.iter().position(|a| a.value == value) {
-                Some(i) => used[i] = true,
-                None => {
-                    problems.push(Problem { at: at.to_owned(), id: self.id.clone(), message: format!("`{value}` {says}: {}", self.why) });
-                }
+        let mut entries = HashMap::new();
+        for (i, a) in self.allow.iter().enumerate() {
+            entries.entry(a.value.as_str()).or_insert(i);
+        }
+        for value in missing {
+            match entries.get(value.text.as_str()) {
+                Some(&i) => used[i] = true,
+                None => problems.says(
+                    format_args!("{}", value.at()),
+                    format_args!("`{}` {}: {}", Quote(&value.text), fmt::from_fn(|f| f.write_str(&says(value))), self.why),
+                ),
             }
         }
         for (a, _) in self.allow.iter().zip(used).filter(|(_, used)| !used) {
-            problems.push(Problem {
-                at: format!("allow `{}`", a.value),
-                id: self.id.clone(),
-                message: format!("nothing needs this exception any more; delete it ({})", a.why),
-            });
+            problems
+                .says(format_args!("allow `{}`", a.value), format_args!("nothing needs this exception any more; delete it ({})", a.why));
         }
     }
 }
 
-/// A value an `agree` finds in one place and not where else it must be.
-struct Missing<'a> {
-    value: &'a str,
-    at: &'a str,
-    says: String,
+/// A value that a place of an `agree` finds, and where. The file's name is shared by all its values.
+struct Value {
+    text: String,
+    file: Arc<str>,
+    line: usize,
+}
+
+impl Value {
+    fn at(&self) -> impl Display {
+        fmt::from_fn(|f| write!(f, "{}:{}", self.file, self.line))
+    }
 }
 
 /// The first line where a file's text is not that of the file `first`, and how they differ there.
 fn difference(text: &str, want: &str, first: &str) -> Option<(usize, String)> {
     let (mut here, mut there) = (text.split_inclusive('\n'), want.split_inclusive('\n'));
-    let shown = |line: &str| line.trim_end_matches(['\r', '\n']).to_owned();
+    let shown = |line: &str| Quote(line.trim_end_matches(['\r', '\n'])).to_string();
+    let same = |a: &str, b: &str| a.trim_end_matches(['\r', '\n']) == b.trim_end_matches(['\r', '\n']);
     for n in 1.. {
         return Some(match (here.next(), there.next()) {
             (None, None) => return None,
             (a, b) if a == b => continue,
-            (Some(a), Some(b)) if shown(a) == shown(b) => (n, format!("the line ends differently here and at {first}:{n}")),
+            (Some(a), Some(b)) if same(a, b) => (n, format!("the line ends differently here and at {first}:{n}")),
             (Some(a), Some(b)) => (n, format!("`{}` here, `{}` at {first}:{n}", shown(a), shown(b))),
             (Some(a), None) => (n, format!("`{}` here, where {first} has ended", shown(a))),
             // There is no such line here, so it is said at the last one.
@@ -1395,8 +1445,8 @@ impl Place {
         Ok(files)
     }
 
-    /// Every value the pattern finds in `file` between `after` and `until`, with its `file:line`.
-    fn values(&self, file: &str, read: &mut Read<'_>) -> anyhow::Result<Vec<(String, String)>> {
+    /// Every value the pattern finds in `file` between `after` and `until`, and where.
+    fn values(&self, file: &str, read: &mut Read<'_>, budget: &mut Budget) -> anyhow::Result<Vec<Value>> {
         let pattern = one_group(self.pattern.as_deref().unwrap_or_default())?;
         let after = self.after.as_deref().map(Regex::new).transpose()?;
         let until = self.until.as_deref().map(Regex::new).transpose()?;
@@ -1407,6 +1457,7 @@ impl Place {
                 .find(|(_, line)| after.is_match(line))
                 .with_context(|| format!("`after` `{}` matches no line in {}", after.as_str(), file))?;
         }
+        let name: Arc<str> = file.into();
         let mut found = Vec::new();
         let mut ended = until.is_none();
         for (n, line) in lines {
@@ -1414,7 +1465,10 @@ impl Place {
                 ended = true;
                 break;
             }
-            found.extend(pattern.captures_iter(line).filter_map(|c| c.get(1)).map(|v| (v.as_str().to_owned(), format!("{file}:{n}"))));
+            for value in pattern.captures_iter(line).filter_map(|c| c.get(1)) {
+                budget.take(value.as_str()).with_context(|| format!("`{}` at {file}:{n}", pattern.as_str()))?;
+                found.push(Value { text: value.as_str().to_owned(), file: Arc::clone(&name), line: n });
+            }
         }
         ensure!(ended, "`until` `{}` matches no line after the start in {}", self.until.as_deref().unwrap_or_default(), file);
         Ok(found)
@@ -1422,36 +1476,34 @@ impl Place {
 }
 
 impl Ratchet {
-    fn check(&self, read: &mut Read<'_>, base: &mut Base<'_>, out: &mut Checked) -> anyhow::Result<()> {
+    fn check(&self, read: &mut Read<'_>, base: &mut Base<'_>, out: &mut Out) -> anyhow::Result<()> {
         let pattern = one_group(&self.pattern)?;
         let file = &self.file;
         let (line, now_text, now) =
             number(&pattern, file, &read(file)?)?.with_context(|| format!("`{}` matches nothing in {file}", self.pattern))?;
         match (base.read)(file)? {
-            None => out.notes.push(format!("[{}] {file} is new, nothing was compared", self.id)),
+            None => out.notes.note(format_args!("[{}] {file} is new, nothing was compared", self.id)),
             Some(text) => match number(&pattern, file, &text)? {
-                None => out.notes.push(format!("[{}] the number is new in {file}, nothing was compared", self.id)),
+                None => out.notes.note(format_args!("[{}] the number is new in {file}, nothing was compared", self.id)),
                 Some((_, was_text, was)) => {
                     let wrong = match self.may {
                         Way::Rise => now < was,
                         Way::Fall => now > was,
                     };
                     if wrong && !self.allow.iter().any(|a| same(a.from, was) && same(a.to, now)) {
-                        out.problems.push(Problem {
-                            at: format!("{file}:{line}"),
-                            id: self.id.clone(),
-                            message: format!("`{now_text}` here, `{was_text}` at {}: {}", base.rev, self.why),
-                        });
+                        out.problems.says(
+                            format_args!("{file}:{line}"),
+                            format_args!("`{}` here, `{}` at {}: {}", Quote(&now_text), Quote(&was_text), base.rev, self.why),
+                        );
                     }
                 }
             },
         }
         for a in self.allow.iter().filter(|a| !same(a.to, now)) {
-            out.problems.push(Problem {
-                at: format!("allow `{}` to `{}`", a.from, a.to),
-                id: self.id.clone(),
-                message: format!("the number is not `{}` any more; delete it ({})", a.to, a.why),
-            });
+            out.problems.says(
+                format_args!("allow `{}` to `{}`", a.from, a.to),
+                format_args!("the number is not `{}` any more; delete it ({})", a.to, a.why),
+            );
         }
         Ok(())
     }
@@ -1543,10 +1595,10 @@ impl Require {
 
     /// The files among `paths`, without the symlinks that are no file. One in a folder `dirs` leaves out is not the rule's
     /// business, so it is no problem and no error there; it just isn't the file for a folder below.
-    fn files(&self, paths: &[String], tree: &Tree<'_>, problems: &mut Vec<Problem>) -> anyhow::Result<Vec<String>> {
+    fn files(&self, paths: &[String], tree: &Tree<'_>, problems: &mut Problems) -> anyhow::Result<Vec<String>> {
         let Some(file) = &self.file else {
             let files = Globs::new(&self.files)?;
-            return real_files(paths, tree, &self.id, |p| files.is_match(p), problems);
+            return real_files(paths, tree, |p| files.is_match(p), problems);
         };
         let dirs = Globs::new(&self.dirs)?;
         let mut judged = Vec::with_capacity(paths.len());
@@ -1557,10 +1609,10 @@ impl Require {
             }
             judged.push(path.clone());
         }
-        real_files(&judged, tree, &self.id, |p| split(p).1 == file, problems)
+        real_files(&judged, tree, |p| split(p).1 == file, problems)
     }
 
-    fn check(&self, paths: &[String], read: &mut Read<'_>, out: &mut Checked) -> anyhow::Result<()> {
+    fn check(&self, paths: &[String], read: &mut Read<'_>, out: &mut Out) -> anyhow::Result<()> {
         let allow = globs(self.allow.iter().map(AllowRequire::glob))?;
         let holds = self.holds()?;
         let mut used = vec![false; self.allow.len()];
@@ -1584,9 +1636,10 @@ impl Require {
                 Lack::Patterns(patterns) => Some(patterns),
             })
         };
-        let problem = |at: String, lacks: &str| Problem { at, id: self.id.clone(), message: format!("no {lacks}: {}", self.why) };
         if let Some(file) = &self.file {
-            self.check_dirs(file, paths, &mut lack, &mut allowed, |at, lacks| out.problems.push(problem(at, lacks)))?;
+            self.check_dirs(file, paths, &mut lack, &mut allowed, |at, lacks| {
+                out.problems.says(at, format_args!("no {lacks}: {}", self.why));
+            })?;
         } else {
             let files = Globs::new(&self.files)?;
             let mut looked = false;
@@ -1595,14 +1648,14 @@ impl Require {
                 if let Some(patterns) = lack(path)?
                     && !allowed(path)
                 {
-                    out.problems.push(problem(format!("{path}:1"), &format!("match for {patterns}")));
+                    out.problems.says(format_args!("{path}:1"), format_args!("no match for {patterns}: {}", self.why));
                 }
             }
             // A rule that looks at nothing would pass forever.
             ensure!(looked, "`files` matches no file");
         }
         if excused > 0 {
-            out.notes.push(format!("[{}] `excuse` let {excused} file(s) through", self.id));
+            out.notes.note(format_args!("[{}] `excuse` let {excused} file(s) through", self.id));
         }
         let has = match (&self.file, &self.pattern) {
             (Some(file), None) => format!("folder there has {file}"),
@@ -1610,11 +1663,7 @@ impl Require {
             (None, _) => "file there has a match for `pattern`".to_owned(),
         };
         for (a, _) in self.allow.iter().zip(used).filter(|(_, used)| !used) {
-            out.problems.push(Problem {
-                at: format!("allow `{}`", a.glob()),
-                id: self.id.clone(),
-                message: format!("every {has} now, or is gone; delete it ({})", a.why),
-            });
+            out.problems.says(format_args!("allow `{}`", a.glob()), format_args!("every {has} now, or is gone; delete it ({})", a.why));
         }
         Ok(())
     }
@@ -1626,7 +1675,7 @@ impl Require {
         paths: &[String],
         lack: &mut dyn FnMut(&str) -> anyhow::Result<Option<String>>,
         allowed: &mut dyn FnMut(&str) -> bool,
-        mut report: impl FnMut(String, &str),
+        mut report: impl FnMut(fmt::Arguments<'_>, fmt::Arguments<'_>),
     ) -> anyhow::Result<()> {
         let dirs = Globs::new(&self.dirs)?;
         let mut held = std::collections::BTreeSet::new();
@@ -1637,7 +1686,7 @@ impl Require {
                 has.insert(dir);
             }
         }
-        // What each file read lacks, and whether that was reported: several folders may share one file above them.
+        // Whether each file read lacks something, and whether that was reported: several folders may share one file above them.
         let mut judged = std::collections::BTreeMap::new();
         let mut looked = false;
         // The top of the repository has no name, so no glob can name it.
@@ -1649,18 +1698,22 @@ impl Require {
             let nearest = (root..=parts.len()).rev().map(|n| parts[..n].join("/")).find(|d| has.contains(d.as_str()));
             if let Some(nearest) = nearest {
                 let path = format!("{nearest}/{file}");
+                let mut patterns = None;
                 if !judged.contains_key(&path) {
-                    judged.insert(path.clone(), (lack(&path)?, false));
+                    patterns = lack(&path)?;
+                    judged.insert(path.clone(), (patterns.is_some(), false));
                 }
-                if let Some((Some(patterns), reported)) = judged.get_mut(&path)
+                if let Some((true, reported)) = judged.get_mut(&path)
                     && !allowed(dir)
                     && !std::mem::replace(reported, true)
                 {
-                    report(format!("{path}:1"), &format!("match for {patterns}"));
+                    // Seen first from a folder that an entry excuses: what it lacks wasn't kept, so look again.
+                    let patterns = if patterns.is_some() { patterns } else { lack(&path)? };
+                    report(format_args!("{path}:1"), format_args!("match for {}", patterns.unwrap_or_default()));
                 }
             } else if !allowed(dir) {
                 let above = if root < parts.len() { format!(" or above it, up to {}", parts[..root].join("/")) } else { String::new() };
-                report(dir.to_owned(), &format!("{file}{above}"));
+                report(format_args!("{dir}"), format_args!("{file}{above}"));
             }
         }
         // A rule that looks at nothing would pass forever.
@@ -1674,31 +1727,34 @@ const CRATE: &str = "{crate}";
 /// The files each document must name, by document.
 type Wanted<'p> = std::collections::BTreeMap<String, Vec<&'p str>>;
 
-/// A name that must be a file or a folder: the name, the paths it may stand for (none where it leads out) and its line.
-struct Named {
-    name: String,
-    paths: Vec<String>,
-    line: usize,
+/// The paths that `name` in a document may stand for: in each of `folders` of the crate, or in `from` if there are none. One that
+/// leads out of the repository is none.
+fn stands_for<'a>(
+    name: &'a str,
+    folders: Option<&'a [String]>,
+    krate: &'a str,
+    from: &'a str,
+) -> impl Iterator<Item = String> + Clone + 'a {
+    let listed = folders.unwrap_or_default().iter().map(move |f| Cow::Owned(f.replace(CRATE, krate)));
+    let only = folders.is_none().then_some(Cow::Borrowed(from));
+    listed.chain(only).filter_map(move |f| join(&f, name))
 }
 
-/// Why a name that must be a file or a folder isn't one, or none if it is. The file system finds it, so a symlink counts where
-/// it leads to something git lists or would add. What can't be told (it leaves the repository) is an error.
-fn missing(n: &Named, tree: &Tree<'_>) -> anyhow::Result<Option<String>> {
+/// Whether a name that must be a file or a folder is one: an `Err` if not, with the symlink that leads nowhere if there is one.
+/// `paths` are those it may stand for. The file system finds it, so a symlink counts where it leads to something git lists or would
+/// add. What can't be told (it leaves the repository) is an error.
+fn missing(paths: impl Iterator<Item = String>, tree: &Tree<'_>) -> anyhow::Result<Result<(), Option<String>>> {
     let mut via = None;
-    for p in &n.paths {
-        match tree.resolve(p)? {
-            Found::File(_) | Found::Dir(_) => return Ok(None),
+    for p in paths {
+        match tree.resolve(&p)? {
+            Found::File(_) | Found::Dir(_) => return Ok(Ok(())),
             Found::Missing(at) => via = via.or(at),
+            Found::Long(why) => via = via.or(Some(why)),
             Found::Loop(at) => via = via.or(Some(format!("{at} is a loop of symlinks"))),
             Found::Cant(why) => bail!("can't tell if it exists: {why}"),
         }
     }
-    let what = match n.paths.as_slice() {
-        [] => "leads out of the repository".to_owned(),
-        [one] => format!("{one} does not exist"),
-        many => format!("none of {} exists", many.join(", ")),
-    };
-    Ok(Some(via.map_or(what.clone(), |via| format!("{what} ({via} leads nowhere)"))))
+    Ok(Err(via))
 }
 
 impl Mention {
@@ -1777,7 +1833,7 @@ impl Mention {
         Ok((wanted, docs))
     }
 
-    fn check(&self, paths: &[String], tree: &Tree<'_>, read: &mut Read<'_>, problems: &mut Vec<Problem>) -> anyhow::Result<()> {
+    fn check(&self, paths: &[String], tree: &Tree<'_>, read: &mut Read<'_>, problems: &mut Problems) -> anyhow::Result<()> {
         use std::collections::BTreeSet;
         let name = one_group(&self.name)?;
         let exist = self.exist.as_ref().map(|e| one_group(&e.name)).transpose()?;
@@ -1787,6 +1843,9 @@ impl Mention {
             let folder = format!("{p}/");
             known.range(folder.as_str()..).next().is_some_and(|k| k.starts_with(&folder))
         };
+        // Whether a name for this path names a file at all. The others needn't be remembered.
+        let can_name =
+            |p: &str| known.contains(p) || is_folder(p) || self.suffixes.iter().any(|s| p.strip_suffix(s.as_str()).is_some_and(is_folder));
         let (before, after) = self.doc.split_once(CRATE).unwrap_or((&self.doc, ""));
         let (wanted, docs) = self.documents(paths, &known)?;
         let mut used = vec![false; self.allow.len()];
@@ -1794,39 +1853,36 @@ impl Mention {
         for doc in docs.iter().map(String::as_str) {
             let krate = doc.strip_prefix(before).and_then(|d| d.strip_suffix(after)).unwrap_or_default();
             let from = self.from.as_ref().map_or_else(|| split(doc).0.to_owned(), |f| f.replace(CRATE, krate));
-            let exist_from: Vec<String> = match self.exist.as_ref().and_then(|e| e.from.as_ref()) {
-                Some(f) => f.list().iter().map(|f| f.replace(CRATE, krate)).collect(),
-                None => vec![from.clone()],
-            };
+            let exist_from = self.exist.as_ref().and_then(|e| e.from.as_ref()).map(Strings::list);
             let files = wanted.get(doc).map_or(&[][..], Vec::as_slice);
             if !known.contains(doc) {
                 let unexcused = files.iter().filter(|f| !excused(&allow, f, &mut used)).count();
                 if unexcused > 0 {
-                    problems.push(Problem {
-                        at: doc.to_owned(),
-                        id: self.id.clone(),
-                        message: format!("doesn't exist, so it names none of the {unexcused} file(s) it must: {}", self.why),
-                    });
+                    problems.says(
+                        format_args!("{doc}"),
+                        format_args!("doesn't exist, so it names none of the {unexcused} file(s) it must: {}", self.why),
+                    );
                 }
                 continue;
             }
             // The paths the names stand for; a file is named when it or a folder above it is one of them.
             let mut covered = BTreeSet::new();
             let mut must = Vec::new();
-            for (line, text) in lines_of(&read(doc)?) {
+            let text = read(doc)?;
+            for (line, text) in lines_of(&text) {
                 for n in name.captures_iter(text).filter_map(|c| c.get(1)).filter(|n| !n.is_empty()) {
                     found += 1;
                     let path = join(&from, n.as_str());
                     if exist.is_none() {
-                        must.push(Named { name: n.as_str().to_owned(), paths: path.iter().cloned().collect(), line });
+                        must.push((line, n.as_str()));
                     }
                     // `.` or `..` is no file's description: the folder names are read in, or one above it, names nothing.
-                    covered.extend(path.filter(|p| !(from == *p || from.starts_with(&format!("{p}/")) || p.is_empty())));
+                    let path = path.filter(|p| !(from == *p || from.starts_with(&format!("{p}/")) || p.is_empty()));
+                    covered.extend(path.filter(|p| can_name(p)));
                 }
                 for n in exist.iter().flat_map(|e| e.captures_iter(text)).filter_map(|c| c.get(1)).filter(|n| !n.is_empty()) {
                     found_exist += 1;
-                    let paths = exist_from.iter().filter_map(|f| join(f, n.as_str())).collect();
-                    must.push(Named { name: n.as_str().to_owned(), paths, line });
+                    must.push((line, n.as_str()));
                 }
             }
             // `foo.rs` beside `foo/` is part of it, and either name names both.
@@ -1838,32 +1894,30 @@ impl Mention {
             };
             for file in files {
                 if !named(file) && !excused(&allow, file, &mut used) {
-                    problems.push(Problem {
-                        at: (*file).to_owned(),
-                        id: self.id.clone(),
-                        message: format!("not named in {doc}: {}", self.why),
-                    });
+                    problems.says(format_args!("{file}"), format_args!("not named in {doc}: {}", self.why));
                 }
             }
-            for n in &must {
-                if let Some(what) = missing(n, tree).with_context(|| format!("{doc}:{}: `{}`", n.line, n.name))? {
-                    problems.push(Problem {
-                        at: format!("{doc}:{}", n.line),
-                        id: self.id.clone(),
-                        message: format!("`{}`: {what}: {}", n.name, self.why),
-                    });
-                }
+            for (line, name) in must {
+                let paths = || stands_for(name, exist_from, krate, &from);
+                let via = missing(paths(), tree).with_context(|| format!("{doc}:{line}: `{}`", Quote(name)))?;
+                let Err(via) = via else { continue };
+                let what = fmt::from_fn(|f| match paths().take(2).count() {
+                    0 => write!(f, "leads out of the repository"),
+                    1 => write!(f, "{} does not exist", listed(paths())),
+                    _ => write!(f, "none of {} exists", listed(paths())),
+                });
+                let via = fmt::from_fn(|f| via.as_ref().map_or(Ok(()), |via| write!(f, " ({via} leads nowhere)")));
+                problems.says(format_args!("{doc}:{line}"), format_args!("`{}`: {what}{via}: {}", Quote(name), self.why));
             }
         }
         // A pattern that finds nothing would report every file, so it is wrong, not the documents.
         ensure!(found > 0, "`as` finds no name in any document");
         ensure!(exist.is_none() || found_exist > 0, "`exist.as` finds no name in any document");
         for (a, _) in self.allow.iter().zip(used).filter(|(_, used)| !used) {
-            problems.push(Problem {
-                at: format!("allow `{}`", a.files),
-                id: self.id.clone(),
-                message: format!("every file there is named now, or is gone; delete it ({})", a.why),
-            });
+            problems.says(
+                format_args!("allow `{}`", a.files),
+                format_args!("every file there is named now, or is gone; delete it ({})", a.why),
+            );
         }
         Ok(())
     }
@@ -2029,6 +2083,10 @@ mod tests {
     use crate::tree::Entry;
 
     fn run(rules: &str, files: &[(&str, &str)], base: Option<&[(&str, &str)]>) -> anyhow::Result<Checked> {
+        run_within(Limits::USUAL, rules, files, base)
+    }
+
+    fn run_within(limits: Limits, rules: &str, files: &[(&str, &str)], base: Option<&[(&str, &str)]>) -> anyhow::Result<Checked> {
         let paths: Vec<String> = files.iter().map(|(p, _)| (*p).to_owned()).collect();
         let mut read = |path: &str| {
             let file = files.iter().find(|(p, _)| *p == path).with_context(|| format!("no {path}"))?;
@@ -2044,7 +2102,157 @@ mod tests {
         };
         let base = base.map(|_| Base { rev: "abc123", read: &mut at_base, changes: &mut changes });
         let tree = Tree::new(paths.iter().map(|p| (p.clone(), Entry::File)));
-        Rules::parse(rules)?.check(&[], &paths, &tree, &mut read, base)
+        Rules::parse(rules)?.check_within(limits, &[], &paths, &tree, &mut read, base)
+    }
+
+    /// The problems kept with room for `lines`, and how many were left out.
+    fn first(lines: usize, rules: &str, files: &[(&str, &str)], base: Option<&[(&str, &str)]>) -> (Vec<String>, usize) {
+        let got = run_within(Limits { lines, ..Limits::USUAL }, rules, files, base).unwrap();
+        (got.problems.iter().map(ToString::to_string).collect(), got.problems_left_out)
+    }
+
+    #[test]
+    fn what_is_left_out_is_the_end_of_the_whole_report() {
+        let rules = format!(
+            "{NO_SLEEP}allow = [{{ files = 'src/c.rs', why = 'x' }}, {{ files = 'src/d.rs', why = 'y' }}]\n\
+             [[forbid]]\nid = 'no-b'\nwhy = 'gone'\nfiles = ['src/b*']\n"
+        );
+        let files = [("src/a.rs", "sleep(\nsleep("), ("src/b.rs", "sleep("), ("src/c.rs", "sleep("), ("src/d.rs", "")];
+        let (all, none) = first(99, &rules, &files, None);
+        assert_eq!((all.len(), none), (5, 0), "{all:?}");
+        // `c.rs` needs its entry, and that is known though its line comes after the last one kept.
+        assert!(all[3].starts_with("allow `src/d.rs`"), "{all:?}");
+        for lines in 1..5 {
+            assert_eq!(first(lines, &rules, &files, None), (all[..lines].to_vec(), 5 - lines));
+        }
+        let limits = Limits { bytes: all[0].len() + all[1].len() + 2, ..Limits::USUAL };
+        let got = run_within(limits, &rules, &files, None).unwrap();
+        assert_eq!((got.problems.len(), got.problems_left_out), (2, 3));
+    }
+
+    #[test]
+    fn a_long_reason_is_kept_once_for_all_its_findings() {
+        let got = run(NO_SLEEP, &[("src/a.rs", "sleep(\nsleep(")], None).unwrap();
+        assert!(std::ptr::eq(got.problems[0].message(), got.problems[1].message()));
+        assert!(std::ptr::eq(got.problems[0].id(), got.problems[1].id()));
+    }
+
+    #[test]
+    fn growth_is_counted_in_full_when_the_report_is_not() {
+        let rules = format!("{NO_SLEEP}may = 'not-grow'\nallow = [{{ files = 'src/c.rs', why = 'x' }}]\n");
+        let now = [("src/a.rs", "sleep(\nsleep(\nsleep("), ("src/b.rs", ""), ("src/c.rs", "sleep(")];
+        let fewer = [("src/a.rs", "sleep("), ("src/b.rs", "sleep("), ("src/c.rs", "sleep(")];
+        let (all, _) = first(99, &rules, &now, Some(&fewer));
+        assert_eq!(all.last().unwrap(), "since abc123: [sleep] 2 before, 3 now in the files that changed; a change may not add one");
+        assert_eq!(all.len(), 4, "the entry is needed: {all:?}");
+        assert_eq!(first(1, &rules, &now, Some(&fewer)), (all[..1].to_vec(), 3));
+        // As many as before is fine, whatever the limit.
+        let same = [("src/a.rs", "sleep("), ("src/b.rs", "sleep(\nsleep("), ("src/c.rs", "sleep(")];
+        assert_eq!(first(1, &rules, &now, Some(&same)), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn a_long_target_is_cut_in_a_message() {
+        let links = "[[link]]\nid = 'links'\nwhy = 'x'\nfiles = ['*.md']\n";
+        let gone = "g".repeat(5000);
+        let text = format!("{}\n[r]: {gone}\n", "[x](gone)\n\n".repeat(20));
+        let (all, _) = first(99, links, &[("a.md", &text)], None);
+        assert_eq!(all.len(), 21);
+        assert!(all[20].len() < 4200 && all[20].ends_with("... (5000 bytes): no such file"), "{}", all[20].len());
+        assert_eq!(first(3, links, &[("a.md", &text)], None), (all[..3].to_vec(), 18));
+        // A file that is excused still needs its entry, and one that isn't broken doesn't.
+        let allow = format!("{links}allow = [{{ files = 'a.md', why = 'x' }}, {{ files = 'b.md', why = 'y' }}]\n");
+        let (got, left_out) = first(1, &allow, &[("a.md", &text), ("b.md", "")], None);
+        assert_eq!((got.len(), left_out), (1, 0));
+        assert!(got[0].starts_with("allow `b.md`"), "{got:?}");
+    }
+
+    #[test]
+    fn a_link_to_a_symlink_that_is_not_followed_is_a_problem() {
+        let rules = Rules::parse("[[link]]\nid = 'links'\nwhy = 'x'\nfiles = ['*.md']\n").unwrap();
+        let far = format!("{}a.md", "./".repeat(64));
+        let tree = Tree::new([("a.md".to_owned(), Entry::File), ("far".to_owned(), Entry::Symlink(far))]);
+        let mut read = |_: &str| Ok("[x](far)\n".to_owned());
+        let got = rules.check(&[], &["a.md".to_owned()], &tree, &mut read, None).unwrap();
+        let got: Vec<String> = got.problems.iter().map(ToString::to_string).collect();
+        assert_eq!(got, ["a.md:1: [links] far: no such file: far with a target of more than 64 names"]);
+    }
+
+    #[test]
+    fn toml_that_nests_too_deep_is_an_error_and_not_a_pass() {
+        let deep = |levels: usize| format!("x = {}{}\n", "[".repeat(levels), "]".repeat(levels));
+        assert!(format!("{:#}", Rules::parse(&deep(33)).err().unwrap()).contains("line 1 nests more than 32 levels deep"));
+        // And so is a manifest that a boundary rule reads.
+        let rules = "[[forbid]]\nid = 'u'\nwhy = 'x'\nfiles = ['**/*.rs', '**/Cargo.toml']\npattern = 'unsafe'\n\
+            allow = [{ files = 'a/**', why = 'x' }]\nboundary = { lints = ['rust::x'] }\n";
+        let manifest = |levels| format!("{}[lints.rust]\nx = 'deny'\n", deep(levels));
+        let check = |levels| check(rules, &[("a/Cargo.toml", &manifest(levels)), ("a/b.rs", "unsafe {}")]);
+        assert_eq!(check(32).unwrap(), [""; 0]);
+        let error = format!("{:#}", check(33).unwrap_err());
+        assert!(error.contains("reading a/Cargo.toml: line 1 nests more than 32 levels deep"), "{error}");
+    }
+
+    #[test]
+    fn too_many_values_are_an_error_and_not_a_pass() {
+        let rules = "[[agree]]\nid = 'v'\nwhy = 'x'\nat = [{ file = 'f', pattern = '^(.+)$' }]\n";
+        let values = |values, value_bytes, text: &str| {
+            run_within(Limits { values, value_bytes, ..Limits::USUAL }, rules, &[("f", text)], None).map(|c| c.problems.len())
+        };
+        assert_eq!(values(3, 99, "ab\nab\nab").unwrap(), 0);
+        assert!(format!("{:#}", values(2, 99, "ab\nab\nab").unwrap_err()).contains("`^(.+)$` at f:3: finds more than 2 values"));
+        assert_eq!(values(9, 6, "ab\nab\nab").unwrap(), 0);
+        assert!(values(9, 5, "ab\nab\nab").is_err());
+    }
+
+    #[test]
+    fn notes_are_limited_apart_from_problems() {
+        let rules = "[[forbid]]\nid = 'x'\nwhy = 'x'\nfiles = ['f', '!a', '!b', '!c']\npattern = 'x'\n";
+        let got = run_within(Limits { lines: 2, ..Limits::USUAL }, rules, &[("f", "x")], None).unwrap();
+        assert_eq!((got.notes.len(), got.notes_left_out, got.problems.len(), got.problems_left_out), (2, 1, 1, 0));
+    }
+
+    #[test]
+    fn notes_put_first_count_toward_the_limit() {
+        let limits = Limits { lines: 3, ..Limits::USUAL };
+        let notes = |texts: &[&str]| texts.iter().map(|text| (*text).to_owned()).collect::<Vec<_>>();
+        let mut checked = Checked { notes: notes(&["c", "d"]), ..Checked::default() };
+        checked.notes_before_within(limits, notes(&["a"]));
+        assert_eq!((&checked.notes, checked.notes_left_out), (&notes(&["a", "c", "d"]), 0));
+        checked.notes_before_within(limits, notes(&["x", "y"]));
+        assert_eq!((&checked.notes, checked.notes_left_out), (&notes(&["x", "y", "a"]), 2));
+        checked.note("z");
+        assert_eq!((checked.notes.len(), checked.notes_left_out), (3, 3));
+    }
+
+    #[test]
+    fn what_is_read_through_symlinks_has_a_limit() {
+        let rules = Rules::parse("[[forbid]]\nid = 'x'\nwhy = 'x'\nfiles = ['*']\npattern = 'x'\n").unwrap();
+        let link = |name: &str| (name.to_owned(), Entry::Symlink("f".to_owned()));
+        let tree = Tree::new([("f".to_owned(), Entry::File), link("a"), link("b")]);
+        let paths = ["a", "b", "f"].map(str::to_owned);
+        let check = |linked_bytes| {
+            let limits = Limits { linked_bytes, ..Limits::USUAL };
+            rules.check_within(limits, &[], &paths, &tree, &mut |_| Ok("four".to_owned()), None).map(|found| found.problems.len())
+        };
+        assert_eq!(check(8).unwrap(), 0, "the file itself doesn't count");
+        let error = format!("{:#}", check(7).unwrap_err());
+        assert!(error.contains("b: the symlinks that the rules read lead to more than 7 bytes in all"), "{error}");
+    }
+
+    #[test]
+    fn what_a_visit_finds_is_kept_as_far_as_there_is_room() {
+        let limits = Limits { lines: 3, ..Limits::USUAL };
+        let found = |lines: usize| run(NO_SLEEP, &[("src/a.rs", &"sleep(\n".repeat(lines))], None).unwrap();
+        let visited = |lines: usize, problems_left_out: usize| sites::Visited {
+            problems: found(lines).problems,
+            problems_left_out,
+            ..sites::Visited::default()
+        };
+        let mut checked = found(2);
+        checked.add_within(limits, visited(2, 5));
+        assert_eq!((checked.problems.len(), checked.problems_left_out), (3, 6));
+        checked.add_within(limits, visited(1, 0));
+        assert_eq!((checked.problems.len(), checked.problems_left_out), (3, 7));
     }
 
     fn check(rules: &str, files: &[(&str, &str)]) -> anyhow::Result<Vec<String>> {
@@ -2268,7 +2476,7 @@ mod tests {
         const RULE: &str = "[[forbid]]\nid = 'unwrap'\nwhy = 'use ?'\nfiles = ['src/**']\npattern = '\\.unwrap\\(\\)'\n";
         let lines = |extra: &str, src: &str| {
             let got = run(&format!("{RULE}{extra}\n"), &[("src/a.rs", src)], None).unwrap();
-            got.problems.iter().map(|p| p.at.strip_prefix("src/a.rs:").unwrap().parse().unwrap()).collect::<Vec<usize>>()
+            got.problems.iter().map(|p| p.at().strip_prefix("src/a.rs:").unwrap().parse().unwrap()).collect::<Vec<usize>>()
         };
         assert_eq!(lines("", SRC), [2, 3, 9]);
         assert_eq!(lines("skip = ['comments']", SRC), [2, 9]);
@@ -2294,7 +2502,7 @@ mod tests {
     fn an_excuse_is_read_in_what_skip_leaves_out() {
         let got = |extra: &str, src: &str| {
             let got = run(&format!("{UNWRAP}{extra}\n"), &[("src/a.rs", src)], None).unwrap();
-            (got.problems.into_iter().map(|p| p.at).collect::<Vec<_>>(), got.notes.len())
+            (got.problems.iter().map(|p| p.at().to_owned()).collect::<Vec<_>>(), got.notes.len())
         };
         let above = "// unwrap-ok: a\nw.unwrap();\n\nx.unwrap(); // why\n// .unwrap()";
         let in_item = "#[cfg(test)]\nfn t() { a.unwrap(); } // unwrap-ok: a\nw.unwrap();\n\nx.unwrap();";
@@ -2322,7 +2530,7 @@ mod tests {
             // The lines still reported, and the notes.
             let got = |src: &str| {
                 let got = run(&rules, &[("src/a.rs", src)], None).unwrap();
-                (got.problems.into_iter().map(|p| p.at).collect::<Vec<_>>(), got.notes)
+                (got.problems.iter().map(|p| p.at().to_owned()).collect::<Vec<_>>(), got.notes)
             };
             let one = vec!["[unwrap] `excuse` let 1 line(s) through".to_owned()];
             assert_eq!(got("// unwrap-ok: a constant\nlet w = CONST.parse().unwrap();"), (vec![], one.clone()), "{tokens}");

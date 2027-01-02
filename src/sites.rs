@@ -4,7 +4,7 @@
 //! redirects, tries again, keeps to the limits and reads the anchors, so tests need no network.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,10 +13,14 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::links;
-use crate::rules::{Allow, Problem, excused, globs};
+use crate::report::{Kept, Limits, Problem, Problems, Quote};
+use crate::rules::{Allow, excused, globs};
 
 /// The longest wait before another try. A site that asks for more is not asked again.
 const LONGEST_WAIT: u64 = 60;
+
+/// The longest URL a redirect may lead to, in bytes. Servers refuse one of half that length.
+const LONGEST_URL: usize = 16 * 1024;
 
 /// How a `link` rule checks links to other sites.
 #[derive(Deserialize, Clone)]
@@ -146,8 +150,13 @@ impl TryFrom<String> for Age {
     }
 }
 
-/// One link to another site: `file:line`, and the URL.
-type Link = (String, String);
+/// One link to another site.
+struct Link {
+    /// The file it is in, which its other links share.
+    file: Arc<str>,
+    line: usize,
+    url: String,
+}
 
 /// Picks the links a rule checks, file by file.
 pub(crate) struct Picker<'r> {
@@ -216,11 +225,12 @@ impl External {
 
 impl Picker<'_> {
     /// Takes the links of one file. What is wrong with a link that needs no network is a problem at once.
-    pub(crate) fn file(&mut self, id: &str, path: &str, links: Vec<(usize, String)>, problems: &mut Vec<Problem>) {
+    pub(crate) fn file(&mut self, path: &str, links: Vec<(usize, String)>, problems: &mut Problems) {
         let mut links = links.into_iter().filter(|(_, url)| kind(url).is_some()).peekable();
         if links.peek().is_none() || excused(&self.exclude_path, path, &mut self.used_path) {
             return;
         }
+        let file: Arc<str> = path.into();
         for (line, url) in links {
             let included = self.include.iter().any(|p| p.is_match(&url));
             let mut excluded = false;
@@ -234,33 +244,31 @@ impl Picker<'_> {
                 continue;
             }
             self.any = true;
-            let at = format!("{path}:{line}");
             let wrong = match kind(&url) {
                 Some(Kind::Mail(address)) => wrong_address(address),
                 Some(Kind::File) => Some("a `file:` link leads somewhere only on the machine it was written on".to_owned()),
                 Some(Kind::Web) => {
-                    self.links.push((at, url));
+                    self.links.push(Link { file: Arc::clone(&file), line, url });
                     continue;
                 }
                 None => None,
             };
             if let Some(why) = wrong {
-                problems.push(Problem::new(at, id, format!("{url}: {why}")));
+                problems.says(format_args!("{path}:{line}"), format_args!("{}: {why}", Quote(&url)));
             }
         }
     }
 
     /// The links to fetch. An exception that excuses nothing is a problem, and so is, as an error, a rule with no link.
-    pub(crate) fn finish(self, id: &str, problems: &mut Vec<Problem>) -> anyhow::Result<Sites> {
+    pub(crate) fn finish(self, id: &str, problems: &mut Problems) -> anyhow::Result<Sites> {
         ensure!(self.any, "`external` finds no link to check");
         let urls = self.external.exclude.iter().zip(self.used).map(|(e, used)| (("exclude", &e.url, &e.why), used));
         let paths = self.external.exclude_path.iter().zip(self.used_path).map(|(a, used)| (("exclude_path", &a.files, &a.why), used));
         for ((what, name, why), _) in urls.chain(paths).filter(|(_, used)| !used) {
-            problems.push(Problem::new(
-                format!("{what} `{name}`"),
-                id,
-                format!("no link to another site needs this exception any more; delete it ({why})"),
-            ));
+            problems.says(
+                format_args!("{what} `{name}`"),
+                format_args!("no link to another site needs this exception any more; delete it ({why})"),
+            );
         }
         Ok(Sites { id: id.to_owned(), external: self.external.clone(), links: self.links })
     }
@@ -302,7 +310,10 @@ fn wrong_address(rest: &str) -> Option<String> {
             local.split('.').all(|part| !part.is_empty() && part.chars().all(word)) && domain.contains('.') && domain.split('.').all(label)
         })
     };
-    to.split(',').map(links::unquote).find(|address| !good(address.trim())).map(|address| format!("`{address}` is not a mail address"))
+    to.split(',')
+        .map(links::unquote)
+        .find(|address| !good(address.trim()))
+        .map(|address| format!("`{}` is not a mail address", Quote(&address)))
 }
 
 /// One page to ask for. A redirect is not followed: it is an answer.
@@ -365,8 +376,10 @@ pub struct Sites {
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Visited {
-    /// The broken links.
+    /// The broken links, the first ones if there are very many.
     pub problems: Vec<Problem>,
+    /// How many more there are, which were not kept.
+    pub problems_left_out: usize,
     /// How many pages were asked for, however many links lead there.
     pub fetched: usize,
     /// How many pages the cache knew.
@@ -526,9 +539,13 @@ impl Sites {
     /// Fetches every page once and says which links are broken. `now` is in seconds since 1970. The good answers
     /// replace what `cache` had, and those too old for the rule leave it.
     pub fn visit(&self, fetch: &Fetch<'_>, cache: &mut Cache, now: u64) -> anyhow::Result<Visited> {
+        self.visit_within(Limits::USUAL, fetch, cache, now)
+    }
+
+    fn visit_within(&self, limits: Limits, fetch: &Fetch<'_>, cache: &mut Cache, now: u64) -> anyhow::Result<Visited> {
         let mut pages: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (_, link) in &self.links {
-            let (url, anchor) = self.parts(link);
+        for link in &self.links {
+            let (url, anchor) = self.parts(&link.url);
             pages.entry(url).or_default().extend(anchor);
         }
         let all = pages.len();
@@ -554,13 +571,17 @@ impl Sites {
             }
         }
         let verdicts: BTreeMap<String, Verdict> = urls.into_iter().zip(verdicts).collect();
-        for (at, link) in &self.links {
-            let (url, anchor) = self.parts(link);
+        let mut problems = Problems::new(limits);
+        problems.rule(&self.id, "");
+        for link in &self.links {
+            let (url, anchor) = self.parts(&link.url);
             let Some(verdict) = verdicts.get(&url) else { continue };
             if let Some(why) = verdict.broken.as_ref().or_else(|| verdict.anchors.get(&anchor?)) {
-                out.problems.push(Problem::new(at.clone(), &self.id, format!("{link}: {why}")));
+                problems.says(format_args!("{}:{}", link.file, link.line), format_args!("{}: {why}", Quote(&link.url)));
             }
         }
+        let Kept { lines, left_out, .. } = problems.kept;
+        (out.problems, out.problems_left_out) = (lines, left_out);
         Ok(out)
     }
 
@@ -661,15 +682,18 @@ impl Sites {
     /// What an answer leads to: another request, or a verdict.
     fn judge(&self, job: &Job, page: &Page, answer: Answer) -> Step {
         let now = Instant::now();
-        let via = if job.hops > 0 { format!(" (redirected to {})", job.url) } else { String::new() };
+        let via = if job.hops > 0 { format!(" (redirected to {})", Quote(&job.url)) } else { String::new() };
         let (why, wait) = match answer {
             Answer::Failed { why, again } => (why, if again { self.external.wait(job.tries, None) } else { None }),
             Answer::Response(r) => {
                 let redirect = if matches!(r.status, 301 | 302 | 303 | 307 | 308) { r.location.as_deref() } else { None };
                 if let Some(to) = redirect.filter(|_| job.hops < self.external.max_redirects) {
                     return match join(&job.url, to) {
+                        Some(url) if url.len() > LONGEST_URL => {
+                            Step::Done(Verdict::broken(format!("redirects to a URL of more than {LONGEST_URL} bytes{via}")))
+                        }
                         Some(url) => Step::Ask(Job { url, hops: job.hops + 1, not_before: now, ..*job }),
-                        None => Step::Done(Verdict::broken(format!("redirects to `{to}`, which is no page{via}"))),
+                        None => Step::Done(Verdict::broken(format!("redirects to `{}`, which is no page{via}", Quote(to)))),
                     };
                 }
                 if self.external.accepts(r.status) {
@@ -741,7 +765,7 @@ impl Page {
             if missing {
                 let what = if self.view == View::Source { "line" } else { "anchor" };
                 let cut = if r.cut { " in the part that was read (the page is too long)" } else { "" };
-                verdict.anchors.insert(anchor.clone(), format!("no {what} #{name}{cut}"));
+                verdict.anchors.insert(anchor.clone(), format!("no {what} #{}{cut}", Quote(&name)));
             }
         }
         verdict
@@ -843,7 +867,7 @@ mod tests {
     }
 
     fn sites(settings: &str, links: &[&str]) -> Sites {
-        let links = links.iter().enumerate().map(|(i, url)| (format!("a.md:{}", i + 1), (*url).to_owned())).collect();
+        let links = links.iter().enumerate().map(|(i, url)| Link { file: "a.md".into(), line: i + 1, url: (*url).to_owned() }).collect();
         Sites { id: "web".to_owned(), external: external(settings), links }
     }
 
@@ -859,12 +883,13 @@ mod tests {
     fn picked(settings: &str, files: &[(&str, &[&str])]) -> (Vec<String>, Vec<String>) {
         let external = external(settings);
         let mut picker = external.picker().expect("a picker");
-        let mut problems = Vec::new();
+        let mut problems = Problems::new(Limits::USUAL);
+        problems.rule("web", "");
         for (path, links) in files {
-            picker.file("web", path, links.iter().map(|l| (1, (*l).to_owned())).collect(), &mut problems);
+            picker.file(path, links.iter().map(|l| (1, (*l).to_owned())).collect(), &mut problems);
         }
         let sites = picker.finish("web", &mut problems).expect("links");
-        (sites.links.into_iter().map(|(_, url)| url).collect(), problems.iter().map(ToString::to_string).collect())
+        (sites.links.into_iter().map(|link| link.url).collect(), problems.kept.lines.iter().map(ToString::to_string).collect())
     }
 
     #[test]
@@ -914,7 +939,7 @@ mod tests {
             picked(settings, &[("a.md", &["https://a.com"]), ("old/a.md", &["b.md"])]).1,
             [format!("exclude `gone`: [web] {end} (x)"), format!("exclude_path `old/**`: [web] {end} (y)")]
         );
-        assert!(external("").picker().expect("a picker").finish("web", &mut Vec::new()).is_err());
+        assert!(external("").picker().expect("a picker").finish("web", &mut Problems::new(Limits::USUAL)).is_err());
     }
 
     #[test]
@@ -975,6 +1000,27 @@ mod tests {
         assert_eq!(join("https://a.com", "z").as_deref(), Some("https://a.com/z"));
         assert_eq!((join(base, "file:///etc/passwd"), join(base, "https:///x")), (None, None));
         assert_eq!(encode("https://bücher.example/ü"), "https://bücher.example/%C3%BC");
+    }
+
+    #[test]
+    fn broken_links_past_the_limit_are_counted() {
+        let sites = sites("", &["https://a.com/1", "https://a.com/2", "https://a.com/3"]);
+        let limits = Limits { lines: 2, ..Limits::USUAL };
+        let visited = sites.visit_within(limits, &|_| Ok(page(404, "", "")), &mut Cache::default(), 0).expect("visited");
+        assert_eq!((visited.problems.len(), visited.problems_left_out, visited.fetched), (2, 1, 3));
+    }
+
+    #[test]
+    fn a_redirect_to_a_very_long_url_is_not_followed() {
+        let to = |len: usize| format!("https://b.com/{}", "x".repeat(len - "https://b.com/".len()));
+        for (len, broken) in [(LONGEST_URL, 0), (LONGEST_URL + 1, 1)] {
+            let fetch = |r: &Request<'_>| {
+                let location = r.url.starts_with("https://a.com/").then(|| to(len));
+                Ok(Answer::Response(Response { status: if location.is_some() { 302 } else { 200 }, location, ..Response::default() }))
+            };
+            let visited = sites("", &["https://a.com/"]).visit(&fetch, &mut Cache::default(), 0).expect("visited");
+            assert_eq!(visited.problems.len(), broken, "{len}");
+        }
     }
 
     #[test]

@@ -7,13 +7,34 @@
 
 use std::borrow::Borrow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
+use std::sync::Arc;
 
 use anyhow::bail;
 
-/// Symlinks followed before giving up: the file system's own limit is 40 too.
-const HOPS: usize = 40;
+/// How far a symlink is followed. Each one is walked once, whatever leads to it, so all of them together take no more than
+/// `names` steps for each symlink there is. Tests use small ones.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Symlinks on the way from a path to what it leads to.
+    hops: usize,
+    /// Bytes of a symlink's target.
+    bytes: usize,
+    /// Names in a symlink's target, `.` and `..` among them.
+    names: usize,
+}
+
+impl Limits {
+    const USUAL: Self = Self {
+        // The file system's own limit.
+        hops: 40,
+        // The longest path that Linux takes, so no checkout there has a longer target.
+        bytes: 4096,
+        // Several times as deep as people nest folders.
+        names: 64,
+    };
+}
 
 /// What git lists at a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +59,8 @@ pub enum Found {
     Missing(Option<String>),
     /// A symlink that leads back to itself.
     Loop(String),
+    /// A symlink that is not followed to its end, as its target is too long or there are too many after it. Which, and why.
+    Long(String),
     /// It leads where this tool can't see: out of the repository, or into a submodule. Why.
     Cant(String),
 }
@@ -78,10 +101,57 @@ mod reads {
 }
 
 /// What a lookup of one path finds.
+#[derive(Clone, Copy)]
 enum At {
     Nothing,
     Dir,
-    Entry(Entry),
+    File,
+    Symlink,
+    Submodule,
+}
+
+/// Where a symlink leads, once every one on the way is followed. The texts are shared: many may lead to one place.
+#[derive(Clone)]
+enum Led {
+    /// To what is at this path from the top of the repository, through so many symlinks, this last one (as `link -> target`).
+    To {
+        real: Arc<str>,
+        hops: usize,
+        via: Arc<str>,
+    },
+    Not(Not),
+}
+
+/// Why a path leads to nothing here.
+#[derive(Clone)]
+enum Not {
+    Missing(Option<Arc<str>>),
+    Loop(Arc<str>),
+    Long(Arc<str>),
+    /// Out of the repository, through this symlink if it was one.
+    Outside(Option<Arc<str>>),
+    /// Into this submodule.
+    Inside(Arc<str>),
+}
+
+/// A path on its way through the tree.
+struct Walk {
+    /// The symlink whose target it is, or none for the path that was asked for.
+    link: Option<String>,
+    path: String,
+    /// How much of `path` is done.
+    at: usize,
+    /// Where it is, from the top of the repository, so that `..` can leave the root and stay inside. No symlink is left in it.
+    real: String,
+    hops: usize,
+    via: Option<Arc<str>>,
+}
+
+/// How far a [`Walk`] came.
+enum Came {
+    /// To a symlink that must be walked first.
+    Before(String),
+    End(Led),
 }
 
 /// Lists what git has at or below a path that isn't in the tree yet.
@@ -97,6 +167,13 @@ struct Inner<'a> {
     /// The folders from the top of the repository down to the root the paths are relative to: they start with `..` when a
     /// symlink leads above that root and stays in the repository.
     prefix: Vec<String>,
+    limits: Limits,
+    /// Where each symlink that was walked leads.
+    led: HashMap<String, Led>,
+    /// The places symlinks lead to, each once.
+    reals: HashSet<Arc<str>>,
+    /// The last path found with nothing but folders on it, so that the next one in there isn't looked up name by name.
+    folder: String,
 }
 
 impl<'a> Tree<'a> {
@@ -107,6 +184,10 @@ impl<'a> Tree<'a> {
             asked: BTreeSet::new(),
             more: None,
             prefix: Vec::new(),
+            limits: Limits::USUAL,
+            led: HashMap::new(),
+            reals: HashSet::new(),
+            folder: String::new(),
         }))
     }
 
@@ -126,11 +207,15 @@ impl<'a> Tree<'a> {
     }
 
     /// `full`, a path from the top of the repository, as the paths here are written: from the root.
-    fn written(&self, full: &[String]) -> String {
+    fn written(&self, full: &str) -> String {
         let me = self.0.borrow();
-        let common = me.prefix.iter().zip(full).take_while(|(a, b)| a == b).count();
+        if me.prefix.is_empty() {
+            return full.to_owned();
+        }
+        let full: Vec<&str> = full.split('/').filter(|p| !p.is_empty()).collect();
+        let common = me.prefix.iter().zip(&full).take_while(|(a, b)| a == *b).count();
         let ups = std::iter::repeat_n("..", me.prefix.len() - common);
-        ups.chain(full[common..].iter().map(String::as_str)).collect::<Vec<_>>().join("/")
+        ups.chain(full[common..].iter().copied()).collect::<Vec<_>>().join("/")
     }
 
     fn at(&self, path: &str) -> anyhow::Result<At> {
@@ -146,10 +231,17 @@ impl<'a> Tree<'a> {
         if ups > 0 && path.split('/').all(|p| p == "..") {
             return Ok(At::Dir);
         }
-        let dir = format!("{path}/");
+        let mut dir = String::new();
         loop {
             if let Some(entry) = me.entries.get(path) {
-                return Ok(At::Entry(entry.clone()));
+                return Ok(match entry {
+                    Entry::File => At::File,
+                    Entry::Symlink(_) => At::Symlink,
+                    Entry::Submodule => At::Submodule,
+                });
+            }
+            if dir.is_empty() {
+                dir = format!("{path}/");
             }
             if me
                 .entries
@@ -177,61 +269,170 @@ impl<'a> Tree<'a> {
 
     /// Whether git lists a symlink at `path`.
     pub(crate) fn is_symlink(&self, path: &str) -> anyhow::Result<bool> {
-        Ok(matches!(self.at(path)?, At::Entry(Entry::Symlink(_))))
+        Ok(matches!(self.at(path)?, At::Symlink))
+    }
+
+    /// How much of `path` is known to be nothing but folders: the names it has in common with the last such path.
+    fn known(&self, path: &str) -> usize {
+        let me = self.0.borrow();
+        let same = path.bytes().zip(me.folder.bytes()).take_while(|(a, b)| a == b).count();
+        let ends = |text: &str| text.len() == same || text.as_bytes()[same] == b'/';
+        if ends(path) && ends(&me.folder) { same } else { path.as_bytes()[..same].iter().rposition(|b| *b == b'/').unwrap_or(0) }
+    }
+
+    /// Remembers that there are nothing but folders on `path`. One with `..` is not of use: it can be written in two ways.
+    fn learn(&self, path: &str) {
+        let mut me = self.0.borrow_mut();
+        if me.folder != path && !path.split('/').any(|p| p == "..") {
+            path.clone_into(&mut me.folder);
+        }
     }
 
     /// Where `path` leads, following every symlink on the way as the file system does.
     pub fn resolve(&self, path: &str) -> anyhow::Result<Found> {
-        let mut todo: VecDeque<String> = path.split('/').map(str::to_owned).collect();
-        // From the top of the repository, so that `..` can leave the root and stay inside.
-        let mut done: Vec<String> = self.0.borrow().prefix.clone();
-        let (mut hops, mut via) = (0, None);
-        while let Some(part) = todo.pop_front() {
-            match part.as_str() {
-                "" | "." => continue,
-                ".." => {
-                    if done.pop().is_none() {
-                        return Ok(Found::Cant(format!("{} leads outside the repository", via.unwrap_or_else(|| path.to_owned()))));
+        let known = self.known(path);
+        let mut real = self.0.borrow().prefix.join("/");
+        push(&mut real, &path[..known]);
+        // The path, and above it each symlink that the one below waits for.
+        let mut walks = vec![Walk { link: None, path: path.to_owned(), at: known, real, hops: 0, via: None }];
+        let mut open = HashSet::new();
+        loop {
+            let Some(walk) = walks.last_mut() else { bail!("{path} leads nowhere") };
+            let led = match self.go_on(walk)? {
+                Came::Before(link) => {
+                    let shown = match self.target_of(&link) {
+                        Ok(target) => {
+                            let shown: Arc<str> = format!("{link} -> {target}").into();
+                            if open.contains(&link) {
+                                Err(Not::Loop(shown))
+                            } else if target.starts_with('/') {
+                                Err(Not::Outside(Some(shown)))
+                            } else if target.is_empty() {
+                                Err(Not::Missing(Some(shown)))
+                            } else {
+                                Ok((target, shown))
+                            }
+                        }
+                        Err(why) => Err(Not::Long(why.into())),
+                    };
+                    match shown {
+                        Ok((target, shown)) => {
+                            let real = walk.real.clone();
+                            open.insert(link.clone());
+                            walks.push(Walk { link: Some(link), path: target, at: 0, real, hops: 1, via: Some(shown) });
+                        }
+                        Err(not) => {
+                            self.0.borrow_mut().led.insert(link, Led::Not(not));
+                        }
                     }
                     continue;
                 }
-                _ => done.push(part),
+                Came::End(led) => led,
+            };
+            let Some(walk) = walks.pop() else { continue };
+            if let Some(link) = walk.link {
+                open.remove(&link);
+                self.0.borrow_mut().led.insert(link, led);
+                continue;
             }
-            let here = self.written(&done);
-            let last = todo.iter().all(|p| p.is_empty() || p == ".");
-            match self.at(&here)? {
-                At::Nothing => return Ok(Found::Missing(via)),
-                At::Entry(Entry::File) if !last => return Ok(Found::Missing(via)),
-                At::Entry(Entry::Submodule) if !last => {
-                    return Ok(Found::Cant(format!("{path} is inside the submodule {here}, whose files this repository doesn't have")));
+            return Ok(match led {
+                Led::To { real, via, .. } => {
+                    let here = self.written(&real);
+                    match self.at(&here)? {
+                        At::File => Found::File(here),
+                        At::Dir | At::Submodule => Found::Dir(here),
+                        At::Nothing | At::Symlink => Found::Missing(Some(via.to_string()).filter(|via| !via.is_empty())),
+                    }
                 }
-                At::Dir | At::Entry(Entry::File | Entry::Submodule) => {}
-                At::Entry(Entry::Symlink(target)) => {
-                    let shown = format!("{here} -> {target}");
-                    hops += 1;
-                    if hops > HOPS {
-                        return Ok(Found::Loop(shown));
-                    }
-                    if target.starts_with('/') {
-                        return Ok(Found::Cant(format!("{shown} leads outside the repository")));
-                    }
-                    if target.is_empty() {
-                        return Ok(Found::Missing(Some(shown)));
-                    }
-                    done.pop();
-                    for part in target.split('/').rev() {
-                        todo.push_front(part.to_owned());
-                    }
-                    via = Some(shown);
+                Led::Not(Not::Missing(via)) => Found::Missing(via.map(|via| via.to_string())),
+                Led::Not(Not::Loop(shown)) => Found::Loop(shown.to_string()),
+                Led::Not(Not::Long(why)) => Found::Long(why.to_string()),
+                Led::Not(Not::Outside(via)) => Found::Cant(format!("{} leads outside the repository", via.as_deref().unwrap_or(path))),
+                Led::Not(Not::Inside(submodule)) => {
+                    Found::Cant(format!("{path} is inside the submodule {submodule}, whose files this repository doesn't have"))
                 }
-            }
+            });
         }
-        let here = self.written(&done);
-        Ok(match self.at(&here)? {
-            At::Entry(Entry::File) => Found::File(here),
-            At::Dir | At::Entry(Entry::Submodule) => Found::Dir(here),
-            At::Nothing | At::Entry(Entry::Symlink(_)) => Found::Missing(via),
-        })
+    }
+
+    /// Walks until the end, or to a symlink that nobody walked yet.
+    fn go_on(&self, walk: &mut Walk) -> anyhow::Result<Came> {
+        let not = |not| Ok(Came::End(Led::Not(not)));
+        while walk.at < walk.path.len() {
+            let rest = &walk.path[walk.at..];
+            let (name, next) = rest.find('/').map_or((rest, walk.path.len()), |end| (&rest[..end], walk.at + end + 1));
+            match name {
+                "" | "." => {
+                    walk.at = next;
+                    continue;
+                }
+                ".." => {
+                    if walk.real.is_empty() {
+                        return not(Not::Outside(walk.via.clone()));
+                    }
+                    walk.real.truncate(walk.real.rfind('/').unwrap_or(0));
+                    walk.at = next;
+                    continue;
+                }
+                _ => {}
+            }
+            let last = walk.path[next..].split('/').all(|p| p.is_empty() || p == ".");
+            let above = walk.real.len();
+            push(&mut walk.real, name);
+            let mut here = self.written(&walk.real);
+            let mut at = self.at(&here)?;
+            if matches!(at, At::Symlink) {
+                let Some(led) = self.0.borrow().led.get(&here).cloned() else {
+                    walk.real.truncate(above);
+                    return Ok(Came::Before(here));
+                };
+                let (real, hops, via) = match led {
+                    Led::To { real, hops, via } => (real, hops, via),
+                    Led::Not(why) => return not(why),
+                };
+                walk.hops += hops;
+                let most = self.0.borrow().limits.hops;
+                if walk.hops > most {
+                    let from = walk.link.as_deref().unwrap_or(&walk.path);
+                    return not(Not::Long(format!("{from} with more than {most} symlinks to follow").into()));
+                }
+                (*real).clone_into(&mut walk.real);
+                walk.via = Some(via);
+                here = self.written(&walk.real);
+                at = self.at(&here)?;
+            } else if walk.link.is_none() && walk.via.is_none() && matches!(at, At::Dir) {
+                self.learn(&here);
+            }
+            match at {
+                At::Nothing | At::Symlink => return not(Not::Missing(walk.via.clone())),
+                At::File if !last => return not(Not::Missing(walk.via.clone())),
+                At::Submodule if !last => return not(Not::Inside(here.into())),
+                At::Dir | At::File | At::Submodule => {}
+            }
+            walk.at = next;
+        }
+        let mut me = self.0.borrow_mut();
+        let real = me.reals.get(walk.real.as_str()).cloned().unwrap_or_else(|| walk.real.as_str().into());
+        if walk.link.is_some() {
+            me.reals.insert(Arc::clone(&real));
+        }
+        Ok(Came::End(Led::To { real, hops: walk.hops, via: walk.via.clone().unwrap_or_default() }))
+    }
+
+    /// The target of the symlink at `path`, or why it is too long to follow.
+    fn target_of(&self, path: &str) -> Result<String, String> {
+        let me = self.0.borrow();
+        let target = match me.entries.get(path) {
+            Some(Entry::Symlink(target)) => target.as_str(),
+            _ => "",
+        };
+        if target.len() > me.limits.bytes {
+            return Err(format!("{path} with a target of more than {} bytes", me.limits.bytes));
+        }
+        if target.split('/').filter(|name| !name.is_empty()).count() > me.limits.names {
+            return Err(format!("{path} with a target of more than {} names", me.limits.names));
+        }
+        Ok(target.to_owned())
     }
 
     /// The path to read for `path`, with every symlink followed. A path git doesn't list is its own, for the reader to say
@@ -252,6 +453,7 @@ impl<'a> Tree<'a> {
                 bail!("{path} leads nowhere: {via} isn't a file git lists or would add (missing, ignored or not a file)")
             }
             Found::Loop(via) => bail!("{path} is a loop of symlinks: {via}"),
+            Found::Long(why) => bail!("{path} leads nowhere: {why}"),
             Found::Cant(why) => bail!("{path} can't be read: {why}"),
         }
     }
@@ -264,35 +466,44 @@ impl<'a> Tree<'a> {
             Found::Missing(Some(via)) => Some(format!("{path} leads nowhere: {via} isn't a file git lists or would add")),
             Found::Missing(None) => Some(format!("{path} is not a file git lists")),
             Found::Loop(via) => Some(format!("{path} is a loop of symlinks: {via}")),
+            Found::Long(why) => Some(format!("{path} leads nowhere: {why}")),
             Found::Cant(why) => bail!("{path} can't be judged: {why}"),
         })
     }
 
     /// Where a link to `path` in Markdown goes: `path` is the one the link names, with `.` and `..` folded out.
     pub(crate) fn target(&self, path: &str) -> anyhow::Result<Found> {
-        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        let path = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect::<Vec<_>>().join("/");
+        let known = self.known(&path);
         // GitHub shows a symlinked folder as the symlink, and has nothing below it.
-        for end in 1..parts.len() {
-            let folder = parts[..end].join("/");
-            match self.at(&folder)? {
-                At::Entry(Entry::Symlink(_)) => {
+        for (end, _) in path.match_indices('/').filter(|(end, _)| *end > known) {
+            let folder = &path[..end];
+            match self.at(folder)? {
+                At::Symlink => {
                     return Ok(Found::Missing(Some(format!("{folder} is a symlink, which GitHub doesn't follow"))));
                 }
-                At::Entry(Entry::Submodule) => {
+                At::Submodule => {
                     return Ok(Found::Cant(format!("{path} is inside the submodule {folder}, whose files this repository doesn't have")));
                 }
-                At::Entry(Entry::File) | At::Nothing => return Ok(Found::Missing(None)),
-                At::Dir => {}
+                At::File | At::Nothing => return Ok(Found::Missing(None)),
+                At::Dir => self.learn(folder),
             }
         }
-        let path = parts.join("/");
         Ok(match self.at(&path)? {
             At::Nothing => Found::Missing(None),
-            At::Dir | At::Entry(Entry::Submodule) => Found::Dir(path),
-            At::Entry(Entry::File) => Found::File(path),
-            At::Entry(Entry::Symlink(_)) => self.resolve(&path)?,
+            At::Dir | At::Submodule => Found::Dir(path),
+            At::File => Found::File(path),
+            At::Symlink => self.resolve(&path)?,
         })
     }
+}
+
+/// Goes down from the folder `path` to `name`, which may be several names.
+fn push(path: &mut String, name: &str) {
+    if !path.is_empty() && !name.is_empty() {
+        path.push('/');
+    }
+    path.push_str(name);
 }
 
 #[cfg(test)]
@@ -422,6 +633,106 @@ mod tests {
             let bound = links as u64 * 8 * (u64::from(files.ilog2()) + 1);
             assert!(reads <= bound, "{files} files, {links} links: {reads} reads, more than {bound}: a link scans every path");
         }
+    }
+
+    /// A tree that follows no more than `hops` symlinks, with targets of no more than `bytes` and `names`.
+    fn within(hops: usize, bytes: usize, names: usize, entries: &[(&str, Option<&str>)]) -> Tree<'static> {
+        let tree = tree(entries);
+        tree.0.borrow_mut().limits = Limits { hops, bytes, names };
+        tree
+    }
+
+    fn long(why: &str) -> Found {
+        Found::Long(why.to_owned())
+    }
+
+    #[test]
+    fn a_target_is_followed_up_to_its_longest() {
+        let entries = [("d/f", None), ("b4", Some("d//f")), ("b5", Some("./d/f")), ("n3", Some("././d/f"))];
+        let t = within(9, 4, 9, &entries);
+        assert_eq!(t.resolve("b4").unwrap(), Found::File("d/f".into()));
+        assert_eq!(t.resolve("b5").unwrap(), long("b5 with a target of more than 4 bytes"));
+        let t = within(9, 99, 3, &entries);
+        assert_eq!(t.resolve("b5").unwrap(), Found::File("d/f".into()));
+        assert_eq!(t.resolve("n3").unwrap(), long("n3 with a target of more than 3 names"));
+        // It is never a file to read, and never good to link to.
+        assert!(t.file("n3").unwrap_err().to_string().contains("leads nowhere: n3 with a target"));
+        assert!(t.why_not_file("n3").unwrap().unwrap().contains("leads nowhere: n3 with a target"));
+        assert_eq!(t.target("n3").unwrap(), long("n3 with a target of more than 3 names"));
+    }
+
+    #[test]
+    fn a_chain_is_followed_up_to_its_longest_in_any_order() {
+        let entries = [("f", None), ("a", Some("b")), ("b", Some("c")), ("c", Some("f")), ("d", Some("a/../f"))];
+        for order in [["a", "b", "c"], ["c", "b", "a"], ["b", "a", "c"]] {
+            let (three, two) = (within(3, 99, 9, &entries), within(2, 99, 9, &entries));
+            for path in order {
+                assert_eq!(three.resolve(path).unwrap(), Found::File("f".into()), "{path}");
+                let want = if path == "a" { long("a with more than 2 symlinks to follow") } else { Found::File("f".into()) };
+                assert_eq!(two.resolve(path).unwrap(), want, "{path}");
+            }
+        }
+        // The usual limit is the file system's.
+        let names: Vec<String> = (0..=41).map(|i| format!("l{i}")).collect();
+        let chain = |len: usize| {
+            Tree::new((0..len).map(|i| (names[i].clone(), Entry::Symlink(names[i + 1].clone()))).chain([(names[len].clone(), Entry::File)]))
+        };
+        assert_eq!(chain(40).resolve("l0").unwrap(), Found::File("l40".into()));
+        assert_eq!(chain(41).resolve("l0").unwrap(), long("l0 with more than 40 symlinks to follow"));
+    }
+
+    #[test]
+    fn what_a_link_was_found_to_lead_to_holds_on_the_way_to_more() {
+        let t = tree(&[
+            ("d/x", None),
+            ("f", None),
+            ("dl", Some("d")),
+            ("fl", Some("f")),
+            ("x", Some("dl/x")),
+            ("y", Some("fl/x")),
+            ("z", Some("dl/../f")),
+        ]);
+        for _ in 0..2 {
+            assert_eq!(t.resolve("dl").unwrap(), Found::Dir("d".into()));
+            assert_eq!(t.resolve("x").unwrap(), Found::File("d/x".into()));
+            assert_eq!(t.resolve("z").unwrap(), Found::File("f".into()));
+            assert_eq!(t.resolve("y").unwrap(), Found::Missing(Some("fl -> f".into())), "a file has nothing below it");
+            assert_eq!(t.resolve("dl/gone").unwrap(), Found::Missing(Some("dl -> d".into())));
+            assert_eq!(t.resolve("d/../dl/x").unwrap(), Found::File("d/x".into()));
+        }
+    }
+
+    #[test]
+    fn a_link_is_walked_once_however_many_lead_to_it() {
+        let chain: Vec<String> = (0..=30).map(|i| format!("c{i}")).collect();
+        let many: Vec<String> = (0..500).map(|i| format!("m{i}")).collect();
+        let mut entries = vec![("c30", None)];
+        entries.extend(chain.windows(2).map(|pair| (pair[0].as_str(), Some(pair[1].as_str()))));
+        entries.extend(many.iter().map(|m| (m.as_str(), Some("c0"))));
+        let t = tree(&entries);
+        reads::take();
+        for m in &many {
+            assert_eq!(t.target(m).unwrap(), Found::File("c30".into()));
+        }
+        let reads = reads::take();
+        // A few lookups each, of about `log n` reads.
+        assert!(reads < 500 * 100, "{reads} reads");
+    }
+
+    #[test]
+    fn a_deep_folder_is_looked_up_once_for_all_that_is_in_it() {
+        let deep = vec!["d"; 200].join("/");
+        let t = Tree::new((0..2).map(|i| (format!("{deep}/f{i}"), Entry::File)));
+        reads::take();
+        for i in 0..1000 {
+            assert_eq!(matches!(t.target(&format!("{deep}/f{i}")).unwrap(), Found::File(_)), i < 2);
+            assert_eq!(matches!(t.resolve(&format!("{deep}/f{i}")).unwrap(), Found::File(_)), i < 2);
+        }
+        let reads = reads::take();
+        assert!(reads < 2000 * 20, "{reads} reads");
+        // A folder with a name that only starts alike is another one.
+        assert_eq!(t.target(&format!("{deep}d")).unwrap(), Found::Missing(None));
+        assert_eq!(t.target(&deep).unwrap(), Found::Dir(deep));
     }
 
     #[test]

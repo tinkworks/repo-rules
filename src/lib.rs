@@ -8,12 +8,15 @@
 #![warn(clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 mod blocks;
+mod config;
 mod links;
+mod report;
 mod rules;
 mod sites;
 mod tokens;
 mod tree;
 
-pub use rules::{Base, Change, Changes, Checked, Count, Problem, Read, Rules, Scope};
+pub use report::Problem;
+pub use rules::{Base, Change, Changes, Checked, Count, Read, Rules, Scope};
 pub use sites::{Answer, Cache, Fetch, Method, Request, Response, Sites, Visited};
 pub use tree::{Entry, Found, Tree};

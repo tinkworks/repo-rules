@@ -128,6 +128,43 @@ fn a_folder_left_out_is_not_read_and_a_typo_is_a_note() {
     assert_eq!(check("['!src/gen/**']").0, Some(2));
 }
 
+/// A symlink is followed through 64 names. One with more is a broken link, and no file to read.
+#[cfg(unix)]
+#[test]
+fn a_symlink_is_followed_up_to_a_limit() {
+    let links = "[[link]]\nid = 'links'\nwhy = 'x'\nfiles = ['a.md']\n";
+    let root = repo("far", &[("repo-rules.toml", links), ("a.md", "[x](near.rs)\n[y](far.rs)\n"), ("f", "// TODO\n")]);
+    for (name, dots) in [("near.rs", 63), ("far.rs", 64)] {
+        std::os::unix::fs::symlink(format!("{}f", "./".repeat(dots)), root.join(name)).expect("symlink");
+    }
+    let found = "a.md:2: [links] far.rs: no such file: far.rs with a target of more than 64 names\n";
+    assert_eq!(repo_rules(&root, &["check"]), (Some(1), found.into()));
+    std::fs::write(root.join("repo-rules.toml"), RULES).expect("write");
+    let (code, out, err) = repo_rules_err(&root, &["check"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("far.rs leads nowhere: far.rs with a target of more than 64 names"), "{err}");
+}
+
+/// After many questions about paths outside the scope, git lists everything at once, and the answers stay the same.
+#[cfg(unix)]
+#[test]
+fn symlinks_out_of_the_scope_are_all_followed() {
+    let rules = RULES.replace("**/*.rs", "src/*.rs");
+    let root = repo("out-of-scope", &[("top", ""), ("sub/repo-rules.toml", &rules)]);
+    let names: Vec<String> = (0..70).map(|i| format!("{i:02}")).collect();
+    for dir in ["sub/src", "sub/in", "up"] {
+        std::fs::create_dir_all(root.join(dir)).expect("mkdir");
+    }
+    for name in &names {
+        let real = if name.ends_with('1') { "up" } else { "sub/in" };
+        std::fs::write(root.join(real).join(name), "// TODO\n").expect("write");
+        let target = if real == "up" { format!("../../up/{name}") } else { format!("../in/{name}") };
+        std::os::unix::fs::symlink(target, root.join(format!("sub/src/{name}.rs"))).expect("symlink");
+    }
+    let found = names.iter().fold(String::new(), |all, name| all + &format!("src/{name}.rs:1: [todo] file an issue\n"));
+    assert_eq!(repo_rules(&root.join("sub"), &["check"]), (Some(1), found));
+}
+
 #[test]
 fn what_cannot_be_checked_is_not_a_pass() {
     let root = repo("unknown", &[("repo-rules.toml", RULES), ("a.rs", "")]);
