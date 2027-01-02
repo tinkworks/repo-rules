@@ -496,7 +496,8 @@ It fetches any address the files name, one inside your network too. [docs/lychee
 - A symlink is not followed when its target is longer than 4,096 bytes or 64 names (`.` and `..` count), or when more than 40
   symlinks are on the way. It then leads nowhere, as one to a missing file does: a problem, or exit 2 when a rule has
   to read it.
-- The text that rules read through symlinks is exit 2 when it is more than 256 MiB in all. A file counts again for each symlink to it.
+- The text that rules read through symlinks is exit 2 when it is more than 256 MiB in all. A file counts again for each symlink to it
+  and for each rule that reads it.
 - A rules file, or a manifest that a `boundary` rule reads, is exit 2 when it is longer than 1 MiB or nests deeper than 32 levels,
   brackets and the dots of keys together.
 - An `agree` that finds more than 1,000,000 values, or 64 MiB of them, is exit 2.

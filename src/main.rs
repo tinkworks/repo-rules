@@ -510,15 +510,21 @@ fn tracked(
         let root = root.to_path_buf();
         // The way up to the top of the repository.
         let top = if place.prefix.is_empty() { ".".to_owned() } else { vec![".."; place.prefix.len()].join("/") };
-        let mut asked = 0;
+        let (mut asked, mut all) = (0, false);
         move |path: &str| {
+            if all {
+                return Ok(Vec::new());
+            }
             asked += 1;
-            Ok(match asked {
-                ..=ASKED => listing(&root, &[path])?.0,
-                // Git starts for each question, so after that many it lists everything once, and nothing is left to ask.
-                _ if asked == ASKED + 1 => listing(&root, &[&top])?.0,
-                _ => Vec::new(),
-            })
+            // Git starts for each question, so after that many it lists everything once, and nothing is left to ask. That fails
+            // on one file it can't take, which may be one that no rule names: then the questions go on one by one.
+            if asked == ASKED + 1
+                && let Ok((found, _)) = listing(&root, &[&top])
+            {
+                all = true;
+                return Ok(found);
+            }
+            Ok(listing(&root, &[path])?.0)
         }
     };
     if scope.under.is_empty() {

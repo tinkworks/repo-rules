@@ -145,23 +145,28 @@ fn a_symlink_is_followed_up_to_a_limit() {
     assert!(err.contains("far.rs leads nowhere: far.rs with a target of more than 64 names"), "{err}");
 }
 
-/// After many questions about paths outside the scope, git lists everything at once, and the answers stay the same.
+/// After 64 questions about paths outside the scope, git lists everything at once, and the answers stay the same: also when
+/// that listing fails on a file no rule names.
 #[cfg(unix)]
 #[test]
 fn symlinks_out_of_the_scope_are_all_followed() {
+    use std::os::unix::ffi::OsStrExt;
     let rules = RULES.replace("**/*.rs", "src/*.rs");
     let root = repo("out-of-scope", &[("top", ""), ("sub/repo-rules.toml", &rules)]);
     let names: Vec<String> = (0..70).map(|i| format!("{i:02}")).collect();
-    for dir in ["sub/src", "sub/in", "up"] {
-        std::fs::create_dir_all(root.join(dir)).expect("mkdir");
-    }
-    for name in &names {
-        let real = if name.ends_with('1') { "up" } else { "sub/in" };
-        std::fs::write(root.join(real).join(name), "// TODO\n").expect("write");
-        let target = if real == "up" { format!("../../up/{name}") } else { format!("../in/{name}") };
-        std::os::unix::fs::symlink(target, root.join(format!("sub/src/{name}.rs"))).expect("symlink");
+    std::fs::create_dir_all(root.join("sub/src")).expect("mkdir");
+    // Each leads into a folder of its own, so each is a question. Those after the 64th lead to both sides of the root.
+    for (i, name) in names.iter().enumerate() {
+        let (real, target) = if i % 2 == 1 { ("up", "../../up") } else { ("sub/in", "../in") };
+        let dir = root.join(format!("{real}{name}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("f"), "// TODO\n").expect("write");
+        std::os::unix::fs::symlink(format!("{target}{name}/f"), root.join(format!("sub/src/{name}.rs"))).expect("symlink");
     }
     let found = names.iter().fold(String::new(), |all, name| all + &format!("src/{name}.rs:1: [todo] file an issue\n"));
+    assert_eq!(repo_rules(&root.join("sub"), &["check"]), (Some(1), found.clone()));
+    let odd = std::ffi::OsStr::from_bytes(b"\xff");
+    std::os::unix::fs::symlink(odd, root.join("odd")).expect("symlink");
     assert_eq!(repo_rules(&root.join("sub"), &["check"]), (Some(1), found));
 }
 
